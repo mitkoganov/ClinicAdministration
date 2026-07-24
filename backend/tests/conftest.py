@@ -9,7 +9,12 @@ from app.db.session import get_db
 from app.main import create_app
 from tests.db_safety import get_test_database_url
 
-pytest_plugins = ["tests.factories", "tests.auth_factories", "tests.calendar_factories"]
+pytest_plugins = [
+    "tests.factories",
+    "tests.auth_factories",
+    "tests.calendar_factories",
+    "tests.patient_factories",
+]
 
 
 @pytest.fixture(scope="session")
