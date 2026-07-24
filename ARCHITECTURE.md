@@ -679,9 +679,6 @@ this slice) so the frontend never has to guess it.
   dedicated profile, specialty, or display-name concept, so the UI shows a
   raw user id wherever a provider is referenced (consistent with the
   existing MED-003 staff roster, which has the same limitation).
-* No patient-record storage beyond the per-appointment contact snapshot —
-  there is no searchable patient directory, and nothing in this slice
-  claims otherwise.
 * No notification delivery (appointment confirmations/reminders) — matches
   the "no email delivery exists" limitation already documented for MED-004.
 * Buffer-vs-buffer and `CalendarBlock`-vs-`Appointment` race protection is
@@ -692,6 +689,166 @@ this slice) so the frontend never has to guess it.
 * Provider-schedule overlap rejection is service-layer only, not a database
   exclusion constraint (see "Domain model" above) — a documented scope
   reduction.
+
+## Patient registry
+
+**[implemented — MED-006]** A tenant-scoped Patient Registry — the
+authoritative administrative identity/contact record, distinct from the
+per-appointment contact snapshot MED-005 introduced (which remains an
+immutable historical fact once an appointment is created — see
+"Appointment integration" below).
+
+### Domain model
+
+`Patient` (`backend/app/models/patient.py`) — tenant-scoped, server-generated
+`patient_number` (unique per tenant, never global, never client-supplied),
+name fields (Unicode-preserving, never auto-title-cased), optional
+`date_of_birth`/`administrative_sex`/contact/address fields, a derived
+`search_name_normalized` column (casefolded, whitespace-collapsed —
+recomputed by `PatientService` on every name-affecting write, never
+independently client-settable), a two-value `PatientStatus`
+(`ACTIVE`/`ARCHIVED`, never a hard delete), and `version` (optimistic
+locking, the same pattern `Appointment.version` already established).
+
+`PatientIdentifier` (`backend/app/models/patient_identifier.py`) — a
+**separate** table (not columns on `Patient`), so a patient can carry more
+than one identifier type/history entry without a migration touching
+`Patient` itself. Carries **only** `ciphertext` (a versioned AEAD
+envelope), `lookup_hash` (a keyed HMAC digest), and `masked_suffix` — there
+is no plaintext column anywhere on this table. A partial unique index
+(`uq_patient_identifiers_tenant_lookup_hash_active`, Postgres `WHERE
+status = 'active'`) enforces "no two active identifiers with the same
+digest within one tenant" — a superseded identifier never blocks reuse,
+and the same real-world identifier is intentionally allowed to exist
+independently in a different tenant (uniqueness is per-tenant, never
+global — see "Identifier encryption and lookup" below for why that holds
+even at the raw-digest level).
+
+`PatientNumberCounter` (`backend/app/models/patient_number_counter.py`) —
+one row per tenant, allocated via a single atomic `INSERT ... ON CONFLICT
+... DO UPDATE ... RETURNING` statement
+(`app.repositories.patient_number_counter`), never `MAX(patient_number) +
+1`. Format: `P-######` (zero-padded 6-digit tenant-local sequence).
+
+`Appointment.patient_id` (nullable FK) links an appointment to a `Patient`.
+`NULL` is a permanently valid state (legacy MED-005 rows, and any future
+manual-snapshot-only booking), never backfilled automatically.
+
+### Identifier encryption and lookup
+
+`backend/app/core/identifier_encryption.py` — AES-256-GCM (via
+`cryptography`'s `AESGCM`, never hand-rolled cipher construction) with a
+versioned envelope: `[format_version][key_id][12-byte random
+nonce][ciphertext+tag]`, base64-encoded. AAD binds the ciphertext to its
+tenant + identifier type, so an envelope cannot be replayed under a
+different record. The key id byte is present from day one specifically so
+a future key rotation needs no envelope-format migration — only a new
+entry in the key-resolution map used at decrypt time.
+
+`backend/app/core/identifier_hmac.py` — keyed HMAC-SHA256 (never unsalted
+hashing — a 10-digit ЕГН space is offline-guessable without a secret key)
+over a domain-separated, tenant- and identifier-type-scoped input. This is
+what makes "uniqueness per tenant, never global" hold even if the raw
+digest values were inspected directly: the same identifier produces a
+different digest per tenant/type.
+
+`backend/app/core/identifier_masking.py` — the last 4 characters are
+visible if the normalized value is longer than 4 characters, otherwise the
+whole value is masked. There is **no plaintext-reveal endpoint** in this
+foundation slice — a deliberate limitation (see "Known limitations"
+below), not an oversight.
+
+Two separate secrets (`Settings.patient_identifier_encryption_key`/
+`patient_identifier_lookup_hmac_key`, both base64-encoded 32-byte values —
+key separation, so compromising one does not compromise the other) back
+these. `app.core.config.resolve_patient_identifier_keys` is the single
+fail-closed check: an insecure, obviously-fake default key value is
+accepted only when `environment` is `development`/`test`; any other
+environment must supply a real value or every identifier operation fails
+closed with `encryption_unavailable`. This check runs lazily at the point
+identifier crypto is actually used, never at general `Settings()`
+construction — `Settings()` is built ad-hoc throughout the test suite for
+many unrelated purposes, and validating this narrow concern there would
+break every one of those unrelated call sites.
+
+### ЕГН / ЛНЧ validation
+
+`backend/app/core/national_identifiers.py` — pure, database-free
+validators. ЕГН: exact 10 digits, a real calendar date decoded with
+century-aware month offset (`01–12` → 1900s, `21–32` → 2000s, `41–52` →
+1800s), and the standard checksum (weights `[2,4,8,5,10,9,7,3,6]`, mod 11).
+ЛНЧ: format + checksum only — deliberately narrower than ЕГН, since its
+month-digit encoding does not decode to a verifiable real calendar date the
+same way (see the module's own docstring). A derived sex-parity hint from a
+valid ЕГН is at most a frontend create-form *suggestion* — it never
+overrides an explicitly entered `Patient.administrative_sex`.
+
+### Duplicate detection
+
+`backend/app/services/patient_duplicate_service.py` — a small, explicit,
+deterministic weighted-scoring function (never a black-box model, never an
+external service): same-name+DOB, same-phone, same-email, and
+name-combined-with-phone/email-without-DOB signals each contribute a fixed
+score. An exact **active identifier** collision is a hard, unconditional
+409 (`patient_identifier_conflict`) handled entirely by
+`PatientIdentifierService`, never by this scoring path. A score at or
+above the strong threshold blocks create/update unless the caller is
+`OWNER`/`MANAGER` and supplies an explicit `duplicate_override` + reason
+(audited as `patient.duplicate_override_used`); a lower score surfaces as a
+non-blocking `duplicate_candidates` list. Never cross-tenant.
+
+### Authorization and field-level visibility
+
+`backend/app/core/authorization.py` adds `PATIENT_READ_ROLES`
+(`OWNER`/`MANAGER`/`OPERATOR`/`AUDITOR`), `PATIENT_WRITE_ROLES`
+(`OWNER`/`MANAGER`/`OPERATOR`), `PATIENT_IDENTIFIER_WRITE_ROLES`/
+`PATIENT_LIFECYCLE_ROLES`/`PATIENT_DUPLICATE_OVERRIDE_ROLES`
+(`OWNER`/`MANAGER` only — narrower than the general write role set, the
+same "most sensitive actions reserved to owner/manager" precedent
+`CALENDAR_CONFIG_ROLES` already established), and
+`PATIENT_CONTACT_VISIBLE_ROLES` (`OWNER`/`MANAGER`/`OPERATOR` — mirrors
+`CALENDAR_CONTACT_VISIBLE_ROLES` exactly). `CONTENT_EDITOR` has zero
+patient access, mirroring its zero calendar access.
+
+`app.api.patients._serialize` is the single chokepoint every patient
+response goes through (mirroring `app.api.appointments._serialize`
+exactly) — `PatientDetailRead` for contact-visible roles,
+`PatientRestrictedRead` (phone/email/address **omitted**, not null-filled)
+otherwise. No route calls `PatientDetailRead.model_validate(...)` directly.
+
+### Appointment integration
+
+`AppointmentService.create` accepts an optional `patient_id`. When set, it
+row-locks the `Patient` (`get_by_id_for_update` — the same row-lock
+pattern `MembershipRepository.lock_active_owner_ids` already established
+for a different race), requires `status=ACTIVE` (else `409
+patient_archived`), and derives `patient_display_name`/`patient_phone`/
+`patient_email` **server-side** from the `Patient` record — any
+client-supplied value for those fields alongside `patient_id` is ignored,
+never trusted. The row lock is what makes the archive-vs-link race
+deterministic: a concurrent archive's `UPDATE` blocks until the linking
+transaction commits or rolls back, and vice versa.
+
+A `Patient` update never mutates a previously-created appointment's
+snapshot — the snapshot is copied once, at create time, and is
+historical from then on (matching MED-005's own established snapshot
+semantics, extended rather than replaced).
+
+### Known limitations
+
+* No full plaintext-identifier-reveal endpoint — a deliberate foundation-
+  stage boundary (see "Identifier encryption and lookup" above).
+* No HMAC key-rotation tooling — the envelope format is rotation-ready
+  (key id byte), but re-deriving existing rows' `lookup_hash` under a new
+  key would require a dedicated background job, not built in this slice.
+* Search uses a plain indexed `ILIKE` over a normalized name column, not
+  `pg_trgm` or any fuzzy-matching extension — adequate at this stage's
+  expected data volume, revisit if it proves insufficient.
+* No automatic Cyrillic↔Latin transliteration in search — a name typed in
+  the "wrong" script for how it was stored will not match.
+* No destructive patient-record merge — `Patient.duplicate_of_patient_id`
+  is a manual-review marker only; a true merge (appointment reassignment,
+  full audit trail, undo policy) is explicit future scope.
 
 ## Deterministic business services
 
@@ -754,13 +911,19 @@ handing a conversation to a human operator without losing context.
   scheduling) described in "Appointments and calendar" above. No
   dedicated practitioner-records, billing, or notification module is
   implemented on top of it yet.
+* `backend/` patient registry (MED-006) — `Patient`/`PatientIdentifier`/
+  `PatientNumberCounter` models, AEAD-encrypted + keyed-HMAC-indexed
+  national identifiers, duplicate detection, field-level PII
+  authorization, and the `patient_id` appointment link described in
+  "Patient registry" above.
 * `frontend/` — Next.js App Router shell with a landing page that displays
   backend health status, `/login`, `/forgot-password`, `/reset-password`,
   `/select-clinic`, and `/invitations/accept` for the authentication flow,
   `/settings/clinic`, `/settings/staff`, and `/settings/security`
   (authenticated change-password), `/calendar` and
   `/settings/{rooms,service-types,schedules,blocks}` for the MED-005
-  scheduling UI — all session-authenticated (`app/lib/api.ts`), with the
+  scheduling UI, `/patients` and `/patients/[patientId]` for the MED-006
+  patient registry — all session-authenticated (`app/lib/api.ts`), with the
   development identity picker (and its `/dev/identity` entry point)
   retained as a local-testing convenience only and never rendered/reachable
   in a production build.
@@ -777,6 +940,7 @@ handing a conversation to a human operator without losing context.
 | services       | Billable clinical services offered by a clinic (implemented as non-billable `AppointmentServiceType` configuration — see "Appointments and calendar"; no price/currency/billing field exists) |
 | schedules      | Provider availability and working hours (implemented — see "Appointments and calendar") |
 | appointments   | Booking, rescheduling, cancellation (implemented — see "Appointments and calendar") |
+| patients       | Administrative patient identity/contact registry, encrypted national identifiers, duplicate detection (implemented — see "Patient registry"); not an EMR/clinical record |
 | knowledge base | Clinic-specific FAQ / policy content for AI-assisted responses    |
 | conversations  | Patient/staff conversational sessions, human handover              |
 | policy engine  | Deterministic evaluation of business/booking policies (the appointment/schedule services above are the first deterministic service functions — see "Deterministic business services") |
