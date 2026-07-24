@@ -101,6 +101,7 @@ class Appointment(Base):
         ),
         Index("ix_appointments_tenant_room_range", "tenant_id", "room_id", "starts_at"),
         Index("ix_appointments_tenant_status", "tenant_id", "status"),
+        Index("ix_appointments_tenant_id_patient_id", "tenant_id", "patient_id"),
         CheckConstraint("starts_at < ends_at", name="ck_appointments_start_before_end"),
         CheckConstraint(
             "length(btrim(patient_display_name)) > 0",
@@ -156,6 +157,17 @@ class Appointment(Base):
     )
     service_type_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("appointment_service_types.id"), nullable=False
+    )
+    # MED-006: optional link to the tenant-scoped Patient Registry. NULL
+    # remains permanently valid (legacy appointments, and any future
+    # manual-snapshot-only booking) - never backfilled automatically, never
+    # required. See tasks/current/task.md "Legacy appointment
+    # compatibility"/"Appointment create compatibility". The contact
+    # SNAPSHOT columns below (patient_display_name/patient_phone/
+    # patient_email) remain the historical record even when this is set -
+    # a later Patient edit never mutates them retroactively.
+    patient_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("patients.id"), nullable=True
     )
     starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

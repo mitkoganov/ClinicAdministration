@@ -9,6 +9,13 @@ from app.models.calendar_block import CalendarBlock, CalendarBlockType
 from app.models.clinic_room import ClinicRoom, ClinicRoomStatus
 from app.models.membership import MembershipRole, MembershipStatus, TenantMembership
 from app.models.one_time_token import OneTimeToken, TokenPurpose
+from app.models.patient import Patient, PatientAdministrativeSex, PatientStatus
+from app.models.patient_identifier import (
+    PatientIdentifier,
+    PatientIdentifierStatus,
+    PatientIdentifierType,
+)
+from app.models.patient_number_counter import PatientNumberCounter
 from app.models.provider_schedule import ProviderSchedule, ProviderScheduleStatus, ScheduleBreak
 from app.models.tenant import Tenant, TenantStatus
 from app.models.tenant_scoped_record import TenantScopedRecord
@@ -27,6 +34,13 @@ __all__ = [
     "MembershipRole",
     "MembershipStatus",
     "OneTimeToken",
+    "Patient",
+    "PatientAdministrativeSex",
+    "PatientIdentifier",
+    "PatientIdentifierStatus",
+    "PatientIdentifierType",
+    "PatientNumberCounter",
+    "PatientStatus",
     "ProviderSchedule",
     "ProviderScheduleStatus",
     "ScheduleBreak",

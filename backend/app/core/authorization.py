@@ -69,6 +69,41 @@ CALENDAR_CONTACT_VISIBLE_ROLES: frozenset[MembershipRole] = frozenset(
     {MembershipRole.OWNER, MembershipRole.MANAGER, MembershipRole.OPERATOR}
 )
 
+# --- MED-006: patient registry foundation ----------------------------------
+# CONTENT_EDITOR gets zero patient registry access anywhere, mirroring its
+# existing zero calendar access. AUDITOR is read-only, masked everywhere,
+# mirroring CALENDAR_CONTACT_VISIBLE_ROLES excluding AUDITOR for the exact
+# same reason. See tasks/current/task.md "Authorization matrix".
+PATIENT_READ_ROLES: frozenset[MembershipRole] = frozenset(
+    {
+        MembershipRole.OWNER,
+        MembershipRole.MANAGER,
+        MembershipRole.OPERATOR,
+        MembershipRole.AUDITOR,
+    }
+)
+PATIENT_WRITE_ROLES: frozenset[MembershipRole] = frozenset(
+    {MembershipRole.OWNER, MembershipRole.MANAGER, MembershipRole.OPERATOR}
+)
+# National-identifier replacement is more sensitive than a general contact
+# edit - narrower than PATIENT_WRITE_ROLES, mirroring CALENDAR_CONFIG_ROLES
+# reserving the most sensitive administrative actions to OWNER/MANAGER even
+# where OPERATOR otherwise has broad write access.
+PATIENT_IDENTIFIER_WRITE_ROLES: frozenset[MembershipRole] = frozenset(
+    {MembershipRole.OWNER, MembershipRole.MANAGER}
+)
+PATIENT_LIFECYCLE_ROLES: frozenset[MembershipRole] = frozenset(
+    {MembershipRole.OWNER, MembershipRole.MANAGER}
+)
+PATIENT_DUPLICATE_OVERRIDE_ROLES: frozenset[MembershipRole] = frozenset(
+    {MembershipRole.OWNER, MembershipRole.MANAGER}
+)
+# Roles permitted to see raw patient contact fields (phone/email/address) -
+# mirrors CALENDAR_CONTACT_VISIBLE_ROLES exactly.
+PATIENT_CONTACT_VISIBLE_ROLES: frozenset[MembershipRole] = frozenset(
+    {MembershipRole.OWNER, MembershipRole.MANAGER, MembershipRole.OPERATOR}
+)
+
 
 def require_calendar_read_or_self(
     context: TenantContext | None, requested_provider_user_id: uuid.UUID

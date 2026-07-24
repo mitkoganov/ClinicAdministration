@@ -117,6 +117,36 @@ class CalendarConflictError(ConflictError):
         self.code = code
 
 
+class PatientConflictError(ConflictError):
+    """MED-006: a machine-readable 409 for patient-registry domain
+    conflicts (e.g. `patient_identifier_conflict`, `patient_duplicate_
+    warning`, `stale_version`, `patient_archived`) - same shape as
+    `CalendarConflictError`, kept as its own class rather than reused
+    across the two unrelated domains."""
+
+    def __init__(self, message: str, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class PatientIdentifierUnavailableError(AppError):
+    """MED-006: the configured encryption/HMAC key is missing or invalid
+    (see app.core.config.resolve_patient_identifier_keys) - a 500, since
+    this is an infrastructure/configuration failure, not a caller error."""
+
+    def __init__(self, message: str = "Identifier encryption is unavailable.") -> None:
+        super().__init__(message, status_code=500, code="encryption_unavailable")
+
+
+class PatientIdentifierDecryptionFailedError(AppError):
+    """MED-006: an existing identifier row's ciphertext could not be
+    decrypted (tampered/corrupted/unknown key) - a 500, since this reflects
+    a data-integrity problem, not a caller error."""
+
+    def __init__(self, message: str = "Stored identifier could not be read.") -> None:
+        super().__init__(message, status_code=500, code="identifier_decryption_failed")
+
+
 def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def handle_app_error(_: Request, exc: AppError) -> JSONResponse:
