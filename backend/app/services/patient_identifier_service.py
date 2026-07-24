@@ -9,6 +9,7 @@ from app.core.errors import (
     ConflictError,
     ForbiddenError,
     NotFoundError,
+    PatientConflictError,
     PatientIdentifierDecryptionFailedError,
     PatientIdentifierUnavailableError,
 )
@@ -64,15 +65,18 @@ class PatientIdentifierService:
             try:
                 validate_egn(normalized)
             except InvalidEgnError as exc:
-                raise ConflictError(str(exc)) from exc
+                raise PatientConflictError(str(exc), code="invalid_national_identifier") from exc
         elif identifier_type == PatientIdentifierType.LNCH:
             try:
                 validate_lnch(normalized)
             except InvalidLnchError as exc:
-                raise ConflictError(str(exc)) from exc
+                raise PatientConflictError(str(exc), code="invalid_national_identifier") from exc
         else:
             if not normalized or len(normalized) > 64:
-                raise ConflictError("Identifier must be between 1 and 64 characters.")
+                raise PatientConflictError(
+                    "Identifier must be between 1 and 64 characters.",
+                    code="invalid_national_identifier",
+                )
         return normalized
 
     def add_identifier(
@@ -101,8 +105,9 @@ class PatientIdentifierService:
                 normalized_value=normalized,
             )
             if self._identifiers.exists_by_lookup_hash(context.tenant_id, lookup_hash):
-                raise ConflictError(
-                    "An active identifier with this value already exists in this clinic."
+                raise PatientConflictError(
+                    "An active identifier with this value already exists in this clinic.",
+                    code="patient_identifier_conflict",
                 )
 
             try:
@@ -144,7 +149,10 @@ class PatientIdentifierService:
         if bumped is None:
             self._db.rollback()
             self._audit(context, "patient.identifier_added", AuditOutcome.REJECTED, patient_id)
-            raise ConflictError("This patient was modified by someone else. Reload and try again.")
+            raise PatientConflictError(
+                "This patient was modified by someone else. Reload and try again.",
+                code="stale_version",
+            )
 
         self._db.commit()
         self._audit(
@@ -185,8 +193,9 @@ class PatientIdentifierService:
             if lookup_hash != existing.lookup_hash and self._identifiers.exists_by_lookup_hash(
                 context.tenant_id, lookup_hash
             ):
-                raise ConflictError(
-                    "An active identifier with this value already exists in this clinic."
+                raise PatientConflictError(
+                    "An active identifier with this value already exists in this clinic.",
+                    code="patient_identifier_conflict",
                 )
 
             try:
@@ -226,7 +235,10 @@ class PatientIdentifierService:
         if bumped is None:
             self._db.rollback()
             self._audit(context, "patient.identifier_replaced", AuditOutcome.REJECTED, patient_id)
-            raise ConflictError("This patient was modified by someone else. Reload and try again.")
+            raise PatientConflictError(
+                "This patient was modified by someone else. Reload and try again.",
+                code="stale_version",
+            )
 
         self._db.commit()
         self._audit(

@@ -60,9 +60,7 @@ class Settings(BaseSettings):
     # app.core.identifier_hmac). `patient_identifier_encryption_key_id` is
     # the current key's id, embedded in every new ciphertext envelope so a
     # future rotation to a new id needs no envelope-format migration.
-    patient_identifier_encryption_key: str = Field(
-        default=_INSECURE_DEFAULT_PATIENT_IDENTIFIER_KEY
-    )
+    patient_identifier_encryption_key: str = Field(default=_INSECURE_DEFAULT_PATIENT_IDENTIFIER_KEY)
     patient_identifier_encryption_key_id: int = Field(default=1, ge=0, le=255)
     patient_identifier_lookup_hmac_key: str = Field(
         default=_INSECURE_DEFAULT_PATIENT_IDENTIFIER_KEY
