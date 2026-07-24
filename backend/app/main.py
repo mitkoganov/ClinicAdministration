@@ -6,6 +6,7 @@ from app.api.availability import router as availability_router
 from app.api.calendar_blocks import router as calendar_blocks_router
 from app.api.clinic import router as clinic_router
 from app.api.health import router as health_router
+from app.api.patients import router as patients_router
 from app.api.provider_schedules import router as provider_schedules_router
 from app.api.rooms import router as rooms_router
 from app.api.service_types import router as service_types_router
@@ -42,6 +43,7 @@ def create_app() -> FastAPI:
     app.include_router(calendar_blocks_router)
     app.include_router(availability_router)
     app.include_router(appointments_router)
+    app.include_router(patients_router)
 
     return app
 

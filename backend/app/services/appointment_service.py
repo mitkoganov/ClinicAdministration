@@ -12,16 +12,24 @@ from app.core.authorization import (
     CALENDAR_WRITE_ROLES,
     require_role,
 )
-from app.core.errors import CalendarConflictError, ConflictError, ForbiddenError, NotFoundError
+from app.core.errors import (
+    CalendarConflictError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    PatientConflictError,
+)
 from app.core.tenant_context import TenantContext
 from app.models.appointment import Appointment, AppointmentStatus
 from app.models.appointment_service_type import ServiceTypeStatus
 from app.models.clinic_room import ClinicRoomStatus
 from app.models.membership import MembershipStatus
+from app.models.patient import PatientStatus
 from app.repositories.appointment import AppointmentRepository
 from app.repositories.appointment_service_type import AppointmentServiceTypeRepository
 from app.repositories.clinic_room import ClinicRoomRepository
 from app.repositories.membership import MembershipRepository
+from app.repositories.patient import PatientRepository
 from app.repositories.tenant import TenantRepository
 from app.services.availability_service import AvailabilityService
 
@@ -85,6 +93,7 @@ class AppointmentService:
         self._rooms = ClinicRoomRepository(db)
         self._memberships = MembershipRepository(db)
         self._tenants = TenantRepository(db)
+        self._patients = PatientRepository(db)
         self._availability = AvailabilityService(db)
 
     # --- Reads --------------------------------------------------------
@@ -286,15 +295,41 @@ class AppointmentService:
         service_type_id: uuid.UUID,
         starts_at: datetime,
         ends_at: datetime,
-        patient_display_name: str,
+        patient_display_name: str | None,
         patient_phone: str | None,
         patient_email: str | None,
         notes: str | None,
+        patient_id: uuid.UUID | None = None,
         override_availability: bool = False,
         override_reason: str | None = None,
     ) -> Appointment:
         try:
             require_role(context, CALENDAR_WRITE_ROLES)
+
+            if patient_id is not None:
+                # `SELECT ... FOR UPDATE` - serializes against a concurrent
+                # archive of this same patient (see
+                # app.repositories.patient.PatientRepository
+                # .get_by_id_for_update and tasks/current/task.md
+                # "Archive-vs-link race").
+                patient = self._patients.get_by_id_for_update(context.tenant_id, patient_id)
+                if patient is None:
+                    raise NotFoundError("Patient not found in this clinic.")
+                if patient.status != PatientStatus.ACTIVE:
+                    raise PatientConflictError(
+                        "Cannot link a new appointment to an archived patient.",
+                        code="patient_archived",
+                    )
+                # Server-derived snapshot ALWAYS wins over any client-
+                # supplied value when patient_id is present - a client
+                # cannot make an appointment's snapshot say something
+                # different from the linked Patient's actual data at
+                # booking time (see task.md "Snapshot policy").
+                patient_display_name = patient.preferred_name or (
+                    f"{patient.first_name} {patient.last_name}"
+                )
+                patient_phone = patient.primary_phone
+                patient_email = patient.email
             if override_availability:
                 require_role(context, CALENDAR_OVERRIDE_ROLES)
                 if not override_reason or not override_reason.strip():
@@ -381,6 +416,7 @@ class AppointmentService:
                 patient_email=patient_email,
                 notes=notes,
                 created_by_user_id=context.user_id,
+                patient_id=patient_id,
             )
         except IntegrityError as exc:
             self._db.rollback()
@@ -395,6 +431,14 @@ class AppointmentService:
         self._db.commit()
         if override_availability:
             self._audit(context, "appointment.override_used", AuditOutcome.SUCCESS, appointment.id)
+        if patient_id is not None:
+            self._audit(context, "appointment.patient_linked", AuditOutcome.SUCCESS, appointment.id)
+            self._audit(
+                context,
+                "appointment.patient_snapshot_created",
+                AuditOutcome.SUCCESS,
+                appointment.id,
+            )
         self._audit(context, "appointment.created", AuditOutcome.SUCCESS, appointment.id)
         return appointment
 
