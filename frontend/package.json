@@ -14,7 +14,8 @@
     "check:forgot-password-copy": "node scripts/check-forgot-password-copy.ts",
     "check:calendar-time": "node scripts/check-calendar-time.ts",
     "check:appointment-policy": "node scripts/check-appointment-policy.ts",
-    "check:appointment-conflict": "node scripts/check-appointment-conflict.ts"
+    "check:appointment-conflict": "node scripts/check-appointment-conflict.ts",
+    "check:patients-policy": "node scripts/check-patients-policy.ts"
   },
   "dependencies": {
     "next": "16.2.10",

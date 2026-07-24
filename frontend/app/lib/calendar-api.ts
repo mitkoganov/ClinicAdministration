@@ -255,6 +255,9 @@ export type Appointment = {
   provider_user_id: string;
   room_id: string | null;
   service_type_id: string;
+  // MED-006: optional link to the Patient Registry - null for legacy/
+  // manual-snapshot appointments (see app/lib/patients-api.ts).
+  patient_id: string | null;
   starts_at: string;
   ends_at: string;
   status: AppointmentStatus;
@@ -302,9 +305,13 @@ export function createAppointment(payload: {
   provider_user_id: string;
   room_id?: string | null;
   service_type_id: string;
+  // When set, the contact snapshot is derived server-side from the
+  // linked Patient - patient_display_name/phone/email become optional
+  // and any value supplied here is ignored (see PatientPicker).
+  patient_id?: string | null;
   starts_at: string;
   ends_at: string;
-  patient_display_name: string;
+  patient_display_name?: string;
   patient_phone?: string | null;
   patient_email?: string | null;
   notes?: string | null;
