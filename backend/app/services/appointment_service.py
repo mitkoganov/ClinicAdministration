@@ -33,6 +33,7 @@ from app.repositories.appointment import AppointmentRepository
 from app.repositories.appointment_service_type import AppointmentServiceTypeRepository
 from app.repositories.clinic_room import ClinicRoomRepository
 from app.repositories.membership import MembershipRepository
+from app.repositories.notification_message import NotificationMessageRepository
 from app.repositories.notification_outbox import NotificationOutboxRepository
 from app.repositories.patient import PatientRepository
 from app.repositories.tenant import TenantRepository
@@ -114,6 +115,7 @@ class AppointmentService:
         self._outbox_service = NotificationOutboxService(db, self._settings)
         self._reminder_scheduling = ReminderSchedulingService(db, self._settings)
         self._notification_outbox_repo = NotificationOutboxRepository(db)
+        self._notification_message_repo = NotificationMessageRepository(db)
 
     # --- MED-007: notification integration helpers -----------------------
 
@@ -184,8 +186,37 @@ class AppointmentService:
         )
 
     def _cancel_pending_notifications(self, appointment: Appointment) -> None:
+        """Broad, aggregate-wide invalidation - used ONLY by `cancel()`
+        (via `_transition`'s `CANCELLED` branch), matching task.md's own
+        "an appointment.cancelled outbox row may itself be enqueued"
+        policy intentionally cancelling every still-pending notification
+        for an appointment that will never happen. Never used by
+        reschedule/complete/no_show - see `_cancel_pending_reminders`."""
         self._notification_outbox_repo.cancel_pending_for_aggregate(
             appointment.tenant_id, "appointment", appointment.id
+        )
+
+    def _cancel_pending_reminders(self, appointment: Appointment) -> None:
+        """Narrow invalidation - cancels ONLY pending REMINDER-derived
+        outbox rows for this appointment, based on explicit reminder
+        identity (`event_type == "appointment.reminder_due"`), never
+        subject/body/template text. Used by `reschedule`/`complete`/
+        `no_show`: an unsent `appointment.created`/`appointment.
+        confirmed`/`appointment.rescheduled`/manual-send notification
+        must survive these transitions untouched (see tasks/current/
+        task.md "Reminder invalidation" / "Complete/no-show"). Also
+        synchronizes the linked `NotificationMessage` rows' own status -
+        the outbox is the worker's claim/processing record, but the
+        message is what every history/audit view actually shows, so
+        leaving it at a stale QUEUED forever (never reflecting the
+        cancellation) would be its own correctness gap."""
+        cancelled_outbox_rows = (
+            self._notification_outbox_repo.cancel_pending_reminders_for_aggregate(
+                appointment.tenant_id, "appointment", appointment.id
+            )
+        )
+        self._notification_message_repo.cancel_by_outbox_ids(
+            [row.id for row in cancelled_outbox_rows]
         )
 
     def _audit_queued(self, context: TenantContext, rows: list[NotificationOutbox | None]) -> None:
@@ -706,12 +737,15 @@ class AppointmentService:
                 code="stale_version",
             )
 
-        # MED-007: cancel every obsolete pending reminder (old starts_at/
+        # MED-007: cancel every obsolete pending REMINDER (old starts_at/
         # version) and re-materialize against the new starts_at/version -
         # new idempotency keys naturally differ, so there is no key
         # collision (see "Reminder invalidation"). Both happen in THIS
-        # transaction, before the commit below.
-        self._cancel_pending_notifications(updated)
+        # transaction, before the commit below. Deliberately narrow -
+        # never the broad aggregate-wide cancellation: an unsent
+        # appointment.created/appointment.confirmed/manual-send
+        # notification for this appointment must survive a reschedule.
+        self._cancel_pending_reminders(updated)
         queued_rows: list[NotificationOutbox | None] = [
             self._notify_appointment_event(
                 updated, "appointment.rescheduled", previous_starts_at=existing.starts_at
@@ -851,17 +885,20 @@ class AppointmentService:
 
         # MED-007: shared by confirm/complete/no_show/cancel - all in
         # THIS transaction, before the commit below (see "Appointment
-        # integration"). complete/no_show/cancel cancel pending reminders
+        # integration"). complete/no_show cancel pending REMINDERS only
         # (there is no reason to remind about an appointment that already
-        # happened or was cancelled); confirm/cancel additionally enqueue
-        # their own patient-facing notice (gated by tenant/preference
-        # settings inside NotificationOutboxService); complete/no_show
-        # never enqueue a patient-facing notice by default.
-        if target_status in (
-            AppointmentStatus.COMPLETED,
-            AppointmentStatus.NO_SHOW,
-            AppointmentStatus.CANCELLED,
-        ):
+        # happened) - an unsent appointment.created/appointment.confirmed/
+        # manual-send notification must survive; cancel() alone uses the
+        # broader aggregate-wide invalidation (task.md's own documented,
+        # intentionally different boundary for a cancelled appointment
+        # that will never happen at all). confirm/cancel additionally
+        # enqueue their own patient-facing notice (gated by tenant/
+        # preference settings inside NotificationOutboxService);
+        # complete/no_show never enqueue a patient-facing notice by
+        # default.
+        if target_status in (AppointmentStatus.COMPLETED, AppointmentStatus.NO_SHOW):
+            self._cancel_pending_reminders(updated)
+        elif target_status == AppointmentStatus.CANCELLED:
             self._cancel_pending_notifications(updated)
         queued_row: NotificationOutbox | None = None
         if event_type == "appointment.confirmed":

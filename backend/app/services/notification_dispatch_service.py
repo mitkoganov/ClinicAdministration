@@ -23,6 +23,7 @@ from app.repositories.notification_delivery_attempt import NotificationDeliveryA
 from app.repositories.notification_message import NotificationMessageRepository
 from app.repositories.notification_outbox import NotificationOutboxRepository
 from app.services.notification_retry import compute_next_available_at, is_retry_exhausted
+from app.services.notification_settings_service import NotificationSettingsService
 from app.services.notification_transport import NotificationTransport
 
 logger = logging.getLogger("notifications")
@@ -46,6 +47,7 @@ class NotificationDispatchService:
         self._messages = NotificationMessageRepository(db)
         self._attempts = NotificationDeliveryAttemptRepository(db)
         self._appointments = AppointmentRepository(db)
+        self._notification_settings = NotificationSettingsService(db)
 
     def _keys(self) -> tuple[bytes, int, bytes]:
         try:
@@ -94,8 +96,16 @@ class NotificationDispatchService:
             self._audit_safe("notification.cancelled", outbox, message, AuditOutcome.SUCCESS)
             return
 
-        self._outbox.increment_attempt_count(outbox.id)
+        # Capture the attempt number BEFORE incrementing - `increment_
+        # attempt_count`'s ORM-enabled `UPDATE` statement can synchronize
+        # (SQLAlchemy's "evaluate" strategy) the in-memory `outbox`
+        # instance's `attempt_count` attribute as a side effect of the
+        # `attempt_count + 1` expression, so reading it AFTER the
+        # increment would silently double-count (a genuine, pre-existing
+        # off-by-one - discovered while adding real backoff-precision
+        # tests for the tenant-configured retry base fix).
         attempt_number = outbox.attempt_count + 1
+        self._outbox.increment_attempt_count(outbox.id)
 
         encryption_key, _key_id, _hmac_key = self._keys()
 
@@ -169,7 +179,7 @@ class NotificationDispatchService:
             return
 
         next_available_at = compute_next_available_at(
-            self._settings_backoff_base_seconds(), attempt_number
+            self._resolve_backoff_base_seconds(outbox.tenant_id), attempt_number
         )
         self._outbox.mark_retry(
             outbox.id, available_at=next_available_at, error_code=result.error_code
@@ -178,13 +188,22 @@ class NotificationDispatchService:
         self._db.commit()
         self._audit_safe("notification.retry_scheduled", outbox, message, AuditOutcome.SUCCESS)
 
-    def _settings_backoff_base_seconds(self) -> int:
-        # A fixed, conservative default when the tenant row cannot be
-        # resolved from here without an extra query - the per-tenant
-        # value copied onto the outbox row at enqueue time already
-        # governs `max_attempts`; the base backoff seconds is a coarser
-        # foundation-level constant shared by the worker for simplicity.
-        return 60
+    def _resolve_backoff_base_seconds(self, tenant_id: uuid.UUID) -> int:
+        """Resolves the ACTUAL tenant-configured
+        `TenantNotificationSettings.retry_backoff_base_seconds` - via the
+        same idempotent get-or-create contract every other notification-
+        settings read in this codebase uses (see
+        NotificationSettingsService.get_or_create), so a tenant that has
+        never touched notification settings still gets a real row (whose
+        `retry_backoff_base_seconds` defaults to 60 at the model level -
+        see app.models.notification_settings), never a silently-different
+        hardcoded value here. Unlike `max_attempts` (copied onto the
+        outbox row once, at enqueue time, so a later settings change
+        never retroactively alters an in-flight row's contract), the
+        backoff BASE is deliberately re-resolved at each retry-scheduling
+        decision - task.md draws that line only around `max_attempts`."""
+        settings_row = self._notification_settings.get_or_create(tenant_id)
+        return settings_row.retry_backoff_base_seconds
 
     def _record_terminal_failure(
         self,

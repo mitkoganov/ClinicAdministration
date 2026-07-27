@@ -6,6 +6,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.models.notification_outbox import STALE_LEASE_MINUTES, NotificationOutbox, OutboxStatus
+from app.models.reminder_rule import REMINDER_EVENT_TYPE
 
 # The first use of `FOR UPDATE SKIP LOCKED` in this codebase (extending,
 # not contradicting, the existing plain-`FOR UPDATE` precedent in
@@ -149,9 +150,14 @@ class NotificationOutboxRepository:
         self, tenant_id: uuid.UUID, aggregate_type: str, aggregate_id: uuid.UUID
     ) -> list[NotificationOutbox]:
         """Marks every `PENDING`/`PROCESSING` outbox row for this
-        aggregate `CANCELLED` - used on reschedule/cancel/complete/no_show
-        to invalidate obsolete pending reminders (see "Reminder
-        invalidation"). Already-`PROCESSED` rows are never touched."""
+        aggregate `CANCELLED` - the BROAD, aggregate-wide invalidation
+        used only by `AppointmentService.cancel()` (an appointment that
+        will never happen at all - see "Reminder invalidation"). Never
+        used by reschedule/complete/no_show, which use the narrower
+        `cancel_pending_reminders_for_aggregate` instead so an unsent
+        appointment.created/appointment.confirmed/manual-send
+        notification survives those transitions. Already-`PROCESSED`
+        rows are never touched."""
         stmt = (
             update(NotificationOutbox)
             .where(
@@ -165,6 +171,65 @@ class NotificationOutboxRepository:
         )
         result = self._db.execute(stmt)
         cancelled = list(result.scalars().all())
+        self._db.flush()
+        return cancelled
+
+    def cancel_pending_reminders_for_aggregate(
+        self, tenant_id: uuid.UUID, aggregate_type: str, aggregate_id: uuid.UUID
+    ) -> list[NotificationOutbox]:
+        """Narrower than `cancel_pending_for_aggregate`: cancels ONLY
+        pending/processing REMINDER-derived rows
+        (`event_type == "appointment.reminder_due"`, never subject/body/
+        template text) for this aggregate - used by
+        `AppointmentService.reschedule`/`complete`/`no_show`, which must
+        leave unrelated pending `appointment.created`/`appointment.
+        confirmed`/`appointment.rescheduled`/manual-send notifications
+        untouched (see tasks/current/task.md "Reminder invalidation" /
+        "Complete/no-show"). `cancel()`'s own broader aggregate-wide
+        invalidation is intentionally left alone - see
+        `cancel_pending_for_aggregate`."""
+        stmt = (
+            update(NotificationOutbox)
+            .where(
+                NotificationOutbox.tenant_id == tenant_id,
+                NotificationOutbox.aggregate_type == aggregate_type,
+                NotificationOutbox.aggregate_id == aggregate_id,
+                NotificationOutbox.event_type == REMINDER_EVENT_TYPE,
+                NotificationOutbox.status.in_([OutboxStatus.PENDING, OutboxStatus.PROCESSING]),
+            )
+            .values(status=OutboxStatus.CANCELLED)
+            .returning(NotificationOutbox)
+        )
+        result = self._db.execute(stmt)
+        cancelled = list(result.scalars().all())
+        self._db.flush()
+        return cancelled
+
+    def cancel_by_id(self, tenant_id: uuid.UUID, outbox_id: uuid.UUID) -> NotificationOutbox | None:
+        """Cancels exactly ONE outbox row by its own id - never
+        aggregate-wide - used for a per-notification cancel request (see
+        NotificationManagementService.cancel_queued_message). Only a
+        `PENDING` row transitions; `PROCESSING` is deliberately excluded
+        (a worker has already claimed it and this codebase's `mark_*`
+        methods write unconditionally by id, so cancelling a `PROCESSING`
+        row here could be silently overwritten by the worker's own
+        in-flight completion - this repository does not claim to support
+        safe interruption of an in-flight send). Any other status is a
+        no-op (returns `None`) so the caller can surface a controlled
+        conflict rather than silently rewriting already-terminal
+        history."""
+        stmt = (
+            update(NotificationOutbox)
+            .where(
+                NotificationOutbox.tenant_id == tenant_id,
+                NotificationOutbox.id == outbox_id,
+                NotificationOutbox.status == OutboxStatus.PENDING,
+            )
+            .values(status=OutboxStatus.CANCELLED)
+            .returning(NotificationOutbox)
+        )
+        result = self._db.execute(stmt)
+        cancelled = result.scalar_one_or_none()
         self._db.flush()
         return cancelled
 

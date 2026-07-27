@@ -70,6 +70,26 @@ class NotificationMessageRepository:
         self._db.flush()
         return message
 
+    def cancel_by_outbox_ids(self, outbox_ids: list[uuid.UUID]) -> None:
+        """Bulk-marks CANCELLED every message whose linked outbox row was
+        just cancelled (see AppointmentService._cancel_pending_reminders)
+        - only a still-pending (`QUEUED`/`RETRY_SCHEDULED`/`SENDING`)
+        message transitions; already-terminal history (`SENT`/`FAILED`/
+        `DELIVERED`/`SKIPPED`/already-`CANCELLED`) is never rewritten."""
+        if not outbox_ids:
+            return
+        self._db.execute(
+            update(NotificationMessage)
+            .where(
+                NotificationMessage.outbox_id.in_(outbox_ids),
+                NotificationMessage.status.in_(
+                    [MessageStatus.QUEUED, MessageStatus.RETRY_SCHEDULED, MessageStatus.SENDING]
+                ),
+            )
+            .values(status=MessageStatus.CANCELLED)
+        )
+        self._db.flush()
+
     def update_status(
         self,
         message_id: uuid.UUID,

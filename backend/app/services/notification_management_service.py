@@ -221,6 +221,13 @@ class NotificationManagementService:
     def cancel_queued_message(
         self, context: TenantContext, message_id: uuid.UUID
     ) -> NotificationMessage:
+        """Cancels ONLY the exact addressed message and its exact linked
+        outbox row (`NotificationMessage.outbox_id`) - `appointment_id`
+        is never used as a cancellation selector, only implicitly as
+        tenant/aggregate context via the message itself. Every other
+        message for the same appointment (a different channel, event
+        type, reminder rule, or already-terminal history) is left
+        completely untouched."""
         try:
             require_role(context, NOTIFICATION_SEND_ROLES)
             message = self._messages.get_by_id(context.tenant_id, message_id)
@@ -238,11 +245,18 @@ class NotificationManagementService:
             self._audit(context, AuditOutcome.REJECTED, message_id)
             raise
 
-        self._outbox_repo.cancel_pending_for_aggregate(
-            context.tenant_id,
-            "appointment",
-            message.appointment_id if message.appointment_id is not None else uuid.uuid4(),
-        )
+        cancelled_outbox = self._outbox_repo.cancel_by_id(context.tenant_id, message.outbox_id)
+        if cancelled_outbox is None:
+            # A genuine race: the outbox row was claimed by the worker
+            # (PROCESSING) or otherwise left PENDING between our read
+            # above and this atomic update - a controlled conflict, not
+            # a silent no-op success, and no audit on this rejection.
+            self._audit(context, AuditOutcome.REJECTED, message_id)
+            raise NotificationConflictError(
+                "This notification is already being processed and can no longer be cancelled.",
+                code="notification_not_sendable",
+            )
+
         self._messages.update_status(message.id, status=MessageStatus.CANCELLED)
         self._db.commit()
         self._audit(context, AuditOutcome.SUCCESS, message_id, event="cancelled")
