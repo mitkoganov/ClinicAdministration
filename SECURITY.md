@@ -508,6 +508,30 @@ begins.
   still-valid reminder for an appointment that was merely confirmed, not
   rescheduled (proven by
   `test_claimed_reminder_with_unchanged_version_and_start_still_sends`).
+* **Threat: a legacy or malformed reminder row bypassing the stale-
+  reminder check entirely because its snapshot is missing or unparsable.**
+  `_parse_reminder_start_snapshot`/`_reminder_is_stale` are FAIL-CLOSED: a
+  missing, `null`, non-string, empty/malformed, or naive (no UTC offset)
+  `appointment_starts_at` snapshot is treated as STALE, never as
+  "nothing to compare against, so assume eligible". This closes the
+  compatibility gap a reminder row enqueued before this snapshot field
+  existed would otherwise exploit — such a row has no authoritative
+  record of its own materialization-time appointment state, so the
+  worker can never actually prove it is still valid, and it resolves to
+  `SKIPPED`/`PROCESSED` (zero transport calls, no retry) rather than
+  being assumed current — proven by
+  `test_legacy_reminder_missing_snapshot_without_reschedule_is_skipped`,
+  `test_legacy_reminder_missing_snapshot_after_reschedule_is_skipped`,
+  `test_reminder_with_null_snapshot_is_skipped`, and the parametrized
+  `test_malformed_snapshot_variants_are_skipped` (empty string, arbitrary
+  text, invalid date components, a non-string number, a dict, a list, and
+  a naive ISO datetime). No schema migration or JSONB backfill retrofits
+  old rows with a snapshot — this is a runtime compatibility policy, not
+  a data migration. A genuinely valid snapshot representing the same
+  instant under a different UTC offset still sends normally (proven by
+  `test_equivalent_timezone_offset_snapshot_still_sends`) — the
+  fail-closed policy never rejects a reminder it can actually prove is
+  still valid.
 * **Threat: template injection / arbitrary code execution via a
   tenant-authored template.** `jinja2.sandbox.SandboxedEnvironment` blocks
   attribute/method access to unsafe objects (confirmed by

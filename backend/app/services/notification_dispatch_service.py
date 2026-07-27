@@ -38,14 +38,52 @@ def _aad(tenant_id: uuid.UUID, channel: object) -> bytes:
     return f"notification-destination|{tenant_id}|{channel_value}".encode()
 
 
+def _parse_reminder_start_snapshot(payload: dict[str, object]) -> datetime | None:
+    """Parses and validates the `appointment_starts_at` reminder dispatch
+    snapshot - a strict, never-permissive parse for the fail-closed
+    compatibility policy below. Returns a genuine timezone-aware UTC
+    `datetime` only when the snapshot is unambiguously valid. Every other
+    case - the key missing entirely, `None`, a non-string value (number/
+    dict/list), an empty/whitespace-only string, an unparseable string,
+    or a NAIVE ISO datetime with no UTC offset at all - returns `None`.
+    This never raises the underlying `ValueError`/`TypeError` to the
+    caller, and never logs the raw payload value (it could, in a future
+    channel, end up carrying more than the allowlisted reference fields
+    - treat it as untrusted input on principle)."""
+    raw = payload.get("appointment_starts_at")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
 def _reminder_is_stale(appointment: Appointment, payload: dict[str, object]) -> bool:
-    """Compares the appointment's CURRENT `starts_at` against the source
-    snapshot captured on the outbox payload when this specific reminder
-    was materialized (at `AppointmentService.create`/`reschedule` - see
-    `NotificationOutboxService.enqueue_appointment_event`). A mismatch
-    means the appointment has since been rescheduled to a different
-    time and this specific claimed reminder instance is for a start
-    time that no longer exists.
+    """Compares the appointment's CURRENT `starts_at` (normalized to UTC)
+    against the source snapshot captured on the outbox payload when this
+    specific reminder was materialized (at `AppointmentService.create`/
+    `reschedule` - see `NotificationOutboxService.enqueue_appointment_
+    event`). Two representations of the same instant with different UTC
+    offsets compare equal (both sides are normalized before comparing) -
+    never a raw string/offset comparison.
+
+    FAIL-CLOSED compatibility policy: a missing, `None`, non-string,
+    malformed, or naive (no-timezone) snapshot is treated as STALE, never
+    as "nothing to compare against, so assume eligible". This matters for
+    any reminder row enqueued before this snapshot field existed (or any
+    row whose payload is otherwise malformed) - such a row has no
+    authoritative record of the appointment state it was materialized
+    against, so its eligibility can never be proven, and it must not be
+    allowed to send. It resolves to `SKIPPED`, exactly like a genuinely
+    stale (rescheduled) reminder - never a fallback to "assume the
+    current appointment state is still correct". A tenant that needs
+    that reminder redelivered gets a fresh, correctly-snapshotted row via
+    this codebase's normal reconciliation/materialization path, never an
+    automatic replacement enqueued from inside this eligibility check.
 
     Deliberately does NOT gate on raw `appointment.version` equality:
     `version` is bumped by every mutation (`confirm()`, a metadata
@@ -55,17 +93,17 @@ def _reminder_is_stale(appointment: Appointment, payload: dict[str, object]) -> 
     alone would false-positive there. `starts_at` is the one field that
     actually determines reminder correctness; the payload's own
     `appointment_version` snapshot is retained for observability/audit
-    only, not as an eligibility gate. Missing snapshot data (e.g. a row
-    enqueued before this fix) is treated as "nothing to compare against"
-    - never stale by absence, only by an actual mismatch."""
-    source_starts_at = payload.get("appointment_starts_at")
-    if not isinstance(source_starts_at, str):
-        return False
-    try:
-        source_dt = datetime.fromisoformat(source_starts_at)
-    except ValueError:
-        return False
-    return appointment.starts_at != source_dt
+    only, never as an eligibility gate."""
+    source_dt = _parse_reminder_start_snapshot(payload)
+    if source_dt is None:
+        return True
+    current_dt = appointment.starts_at
+    if current_dt.tzinfo is None:
+        # DB column is `DateTime(timezone=True)` - always tz-aware in
+        # practice; this is defensive normalization only, never a
+        # silently-assumed-UTC guess about untrusted input.
+        current_dt = current_dt.replace(tzinfo=UTC)
+    return current_dt.astimezone(UTC) != source_dt
 
 
 class NotificationDispatchService:

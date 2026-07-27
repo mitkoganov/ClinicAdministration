@@ -1046,6 +1046,29 @@ ever calling the transport. This closes the race the earlier in-flight
 preservation fix left open: leaving the claimed row untouched no longer
 means a stale reminder can complete as a real send.
 
+The `appointment_starts_at` payload snapshot is a **required, fail-closed
+dispatch precondition** for `appointment.reminder_due` specifically, not
+an optional hint: `_parse_reminder_start_snapshot` demands a genuine,
+timezone-aware, parseable ISO datetime, and a reminder row whose snapshot
+is missing, `null`, a non-string value, malformed, or naive (no UTC
+offset at all) is treated as STALE — never as "nothing to compare
+against, so assume it's still valid". This is the compatibility path for
+any reminder row enqueued before this snapshot field existed (or any row
+with an otherwise corrupted payload): it has no authoritative record of
+the appointment state it was materialized against, so its eligibility
+can never be proven, and it resolves to `SKIPPED`/`PROCESSED` exactly
+like a genuinely stale reminder — no schema migration or JSONB backfill
+is used to retrofit old rows with a snapshot. A tenant that still needs
+that reminder redelivered gets a fresh, correctly-snapshotted row only
+through the normal reconciliation/materialization path (see "Reminder
+generation strategy") — the dispatch eligibility check itself never
+enqueues a replacement. Two snapshot representations of the same instant
+under different UTC offsets compare equal (both sides are normalized to
+UTC before comparing) — never a raw string comparison. This snapshot
+requirement is scoped only to `appointment.reminder_due`; every other
+notification event type (`appointment.created`/`confirmed`/`rescheduled`/
+`cancelled`, manual sends) never carries or needs this field.
+
 Shuts down gracefully on `SIGTERM` — finishes the
 current batch, never claims a new one. An opt-in `worker` service exists
 in `docker-compose.yml` (`profiles: ["worker"]`, mirroring
