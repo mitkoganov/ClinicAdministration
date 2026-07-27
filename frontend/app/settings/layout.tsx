@@ -16,6 +16,9 @@ export default function SettingsLayout({ children }: Readonly<{ children: React.
         <Link href="/settings/service-types">Service types</Link>
         <Link href="/settings/schedules">Provider schedules</Link>
         <Link href="/settings/blocks">Calendar blocks</Link>
+        <Link href="/settings/notifications">Notifications</Link>
+        <Link href="/settings/notification-templates">Notification templates</Link>
+        <Link href="/settings/reminder-rules">Reminder rules</Link>
       </nav>
       <IdentityBanner />
       {children}
