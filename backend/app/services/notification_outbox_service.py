@@ -122,7 +122,7 @@ class NotificationOutboxService:
             else appointment.patient_phone
         )
 
-    def _build_context(
+    def build_context(
         self,
         *,
         appointment: Appointment,
@@ -178,6 +178,7 @@ class NotificationOutboxService:
         available_at: datetime | None = None,
         forced_channel: NotificationChannel | None = None,
         idempotency_key_override: str | None = None,
+        template_event_type: str | None = None,
     ) -> NotificationOutbox | None:
         """Returns the created outbox row, or `None` if the event is
         gated off (settings/preference disabled, or no destination
@@ -227,7 +228,7 @@ class NotificationOutboxService:
         if self._outbox.get_by_idempotency_key(tenant.id, idempotency_key) is not None:
             return None
 
-        context = self._build_context(
+        context = self.build_context(
             appointment=appointment,
             tenant=tenant,
             patient=patient,
@@ -241,7 +242,19 @@ class NotificationOutboxService:
         )
         try:
             resolved = self._templates.resolve_and_render(
-                tenant.id, channel=channel, event_type=event_type, locale=locale, context=context
+                tenant.id,
+                channel=channel,
+                # A manual resend's OWN event_type ("notification.manual_
+                # resend") has no template of its own - template
+                # resolution always uses the original semantic event
+                # (e.g. "appointment.confirmed") that the resend is
+                # re-sending, so the same tenant-override/default lookup
+                # applies. `event_type` on the outbox/message row itself
+                # is left untouched (kept for audit/history distinctness
+                # - see "Notification event types").
+                event_type=template_event_type or event_type,
+                locale=locale,
+                context=context,
             )
         except TemplateRenderError:
             # A foundation-level configuration gap (no tenant override and
