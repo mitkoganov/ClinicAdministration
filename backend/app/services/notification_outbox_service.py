@@ -272,7 +272,17 @@ class NotificationOutboxService:
             raise NotificationDestinationUnavailableError() from exc
         masked = mask_identifier(destination)
 
-        payload: dict[str, object] = {"appointment_id": str(appointment.id)}
+        payload: dict[str, object] = {
+            "appointment_id": str(appointment.id),
+            # Source-state snapshot at materialization time - lets the
+            # dispatch worker detect a stale claimed reminder (appointment
+            # rescheduled/mutated after this row was materialized) via a
+            # final version/start-time comparison immediately before the
+            # transport call, without any new column (see tasks/current/
+            # task.md "Due-time races" / "Source metadata").
+            "appointment_version": appointment.version,
+            "appointment_starts_at": appointment.starts_at.isoformat(),
+        }
         if patient is not None:
             payload["patient_id"] = str(patient.id)
         if reminder_rule_id is not None:

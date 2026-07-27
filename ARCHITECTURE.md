@@ -1019,7 +1019,34 @@ is no longer reminder-eligible), sleeps a short fixed interval, and runs
 a periodic stale-lease reconciliation pass (`recover_stale_leases` —
 resets a `PROCESSING` row whose lease exceeded `STALE_LEASE_MINUTES` back
 to `PENDING` without resetting `attempt_count`) on a longer cadence than
-the main claim loop. Shuts down gracefully on `SIGTERM` — finishes the
+the main claim loop.
+
+The reschedule/complete/no-show bulk reminder invalidation
+(`NotificationOutboxRepository.cancel_pending_reminders_for_aggregate`)
+deliberately excludes an already-claimed row (`PROCESSING` outbox /
+`SENDING` message) — a worker's own in-flight claim is never overwritten
+from underneath it, since the worker's own `mark_*` methods write
+unconditionally by id and would otherwise be silently clobbered by a
+racing bulk cancel, producing a contradictory SENT-after-CANCELLED (or
+CANCELLED-after-SENT) history. This means a reminder claimed just before
+a reschedule commits is left alone by the bulk invalidation path — so
+the worker's OWN final eligibility re-check
+(`NotificationDispatchService._is_still_eligible`) is the layer
+responsible for catching it instead: immediately before the transport
+call, it compares the appointment's CURRENT `starts_at` against the
+`appointment_starts_at` snapshot recorded on the outbox `payload` at
+materialization time (never the raw `version`, which is bumped by every
+mutation — including `confirm()` — not only a reschedule, so gating on
+version alone would false-positive a merely-confirmed appointment's
+still-valid reminder). A mismatch means this specific reminder instance
+is for a start time the appointment no longer has; the worker marks the
+message `SKIPPED` and finalizes the outbox row `PROCESSED` (never
+`PENDING`, so it is never retried, and never left `PROCESSING`) without
+ever calling the transport. This closes the race the earlier in-flight
+preservation fix left open: leaving the claimed row untouched no longer
+means a stale reminder can complete as a real send.
+
+Shuts down gracefully on `SIGTERM` — finishes the
 current batch, never claims a new one. An opt-in `worker` service exists
 in `docker-compose.yml` (`profiles: ["worker"]`, mirroring
 `postgres-test`'s own `profiles: ["test"]` precedent).

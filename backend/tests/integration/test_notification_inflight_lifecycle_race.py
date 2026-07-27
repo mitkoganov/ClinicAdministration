@@ -7,6 +7,18 @@ CANCELLED, which would otherwise be silently overwritten by the worker's
 own in-flight completion moments later, producing a contradictory,
 race-dependent history.
 
+Codex repair (HIGH, new cycle, reported against MED-007 HEAD
+d08c7dc96c29f9a12048bb46ea7650a5b288a0d3): leaving the in-flight row
+untouched is not by itself sufficient - the worker's OWN final
+eligibility re-check (`NotificationDispatchService._is_still_eligible`)
+must also recognize that a reminder claimed for the OLD appointment
+version/`starts_at` is stale once a reschedule commits, even though the
+appointment's status stays CONFIRMED/SCHEDULED throughout. Without that,
+the resumed claim would complete normally and the transport would send a
+reminder for a start time the appointment no longer has. The reschedule
+scenario below now asserts the claimed reminder resolves to SKIPPED, with
+zero transport calls - never SENT, never CANCELLED, never retried.
+
 Real, separate-connection `FOR UPDATE SKIP LOCKED` claim-safety is already
 proven generically (never claimed twice, claim vs. cancellation) by
 test_notification_outbox_concurrency.py / test_notification_worker_
@@ -110,18 +122,23 @@ def _build_in_flight_reminder(client, db_session, calendar_tenancy):
     return created["id"], confirmed["version"], reminder_outbox_id, reminder_message.id
 
 
-def _finish_the_send(db_session, outbox_id) -> NotificationMessage:
+def _finish_the_send(
+    db_session, outbox_id
+) -> tuple[NotificationMessage, CaptureNotificationTransport]:
     """Simulates the worker's original claim resuming and completing -
     the outbox row is still PROCESSING (untouched by the lifecycle op),
-    so the same dispatch code path can finish normally."""
+    so the same dispatch code path can finish normally (or, for a now-
+    stale claimed reminder, resolve to SKIPPED via the final eligibility
+    re-check - see `NotificationDispatchService._is_still_eligible`)."""
     outbox = db_session.get(NotificationOutbox, outbox_id)
     db_session.refresh(outbox)
     transport = CaptureNotificationTransport()
     dispatch = NotificationDispatchService(db_session, get_settings(), transport)
     dispatch.process_claimed_row(outbox)
-    return db_session.execute(
+    message = db_session.execute(
         select(NotificationMessage).where(NotificationMessage.outbox_id == outbox_id)
     ).scalar_one()
+    return message, transport
 
 
 def test_reschedule_never_cancels_an_in_flight_reminder(client, db_session, calendar_tenancy):
@@ -151,10 +168,32 @@ def test_reschedule_never_cancels_an_in_flight_reminder(client, db_session, cale
     db_session.refresh(outbox)
     assert outbox.status == OutboxStatus.PROCESSING  # also untouched
 
-    # The worker's own claim can still resume and finish normally - no
-    # invalid-transition error, ends in a real terminal status.
-    finished = _finish_the_send(db_session, outbox_id)
-    assert finished.status == MessageStatus.SENT
+    # The worker's own claim resumes - the final eligibility re-check now
+    # detects the version/starts_at mismatch against the rescheduled
+    # appointment and marks the message SKIPPED without ever calling the
+    # transport, rather than completing the stale send as SENT.
+    finished, transport = _finish_the_send(db_session, outbox_id)
+    assert finished.status == MessageStatus.SKIPPED
+    assert finished.sent_at is None
+    assert finished.cancelled_at is None
+    assert transport.sent == []  # transport never called for the stale reminder
+
+    final_outbox = db_session.get(NotificationOutbox, outbox_id)
+    db_session.refresh(final_outbox)
+    assert final_outbox.status == OutboxStatus.PROCESSED  # terminal, not left PROCESSING
+    assert final_outbox.locked_at is None
+    assert final_outbox.locked_by is None
+
+    # The new reminder materialized against the new starts_at/version can
+    # still be claimed and sent normally by a later worker cycle.
+    new_reminder = db_session.execute(
+        select(NotificationMessage).where(
+            NotificationMessage.appointment_id == appointment_id,
+            NotificationMessage.event_type == "appointment.reminder_due",
+            NotificationMessage.id != message_id,
+        )
+    ).scalar_one()
+    assert new_reminder.status == MessageStatus.QUEUED
 
 
 def test_complete_never_cancels_an_in_flight_reminder(client, db_session, calendar_tenancy):
@@ -182,8 +221,9 @@ def test_complete_never_cancels_an_in_flight_reminder(client, db_session, calend
     # correctly marks it SKIPPED rather than sending a reminder for an
     # appointment that already happened. This is a real, designed
     # terminal outcome, never an invalid-transition error/exception.
-    finished = _finish_the_send(db_session, outbox_id)
+    finished, transport = _finish_the_send(db_session, outbox_id)
     assert finished.status == MessageStatus.SKIPPED
+    assert transport.sent == []
 
 
 def test_no_show_never_cancels_an_in_flight_reminder(client, db_session, calendar_tenancy):
@@ -205,8 +245,9 @@ def test_no_show_never_cancels_an_in_flight_reminder(client, db_session, calenda
     assert message.status == MessageStatus.SENDING
     assert message.cancelled_at is None
 
-    finished = _finish_the_send(db_session, outbox_id)
+    finished, transport = _finish_the_send(db_session, outbox_id)
     assert finished.status == MessageStatus.SKIPPED
+    assert transport.sent == []
 
 
 def test_manual_cancel_still_rejects_sending_message(client, db_session, calendar_tenancy):

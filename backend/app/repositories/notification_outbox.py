@@ -246,7 +246,12 @@ class NotificationOutboxRepository:
         self._db.execute(
             update(NotificationOutbox)
             .where(NotificationOutbox.id == outbox_id)
-            .values(status=OutboxStatus.PROCESSED, processed_at=text("clock_timestamp()"))
+            .values(
+                status=OutboxStatus.PROCESSED,
+                processed_at=text("clock_timestamp()"),
+                locked_at=None,
+                locked_by=None,
+            )
         )
         self._db.flush()
 

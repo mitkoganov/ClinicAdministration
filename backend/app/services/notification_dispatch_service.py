@@ -38,6 +38,36 @@ def _aad(tenant_id: uuid.UUID, channel: object) -> bytes:
     return f"notification-destination|{tenant_id}|{channel_value}".encode()
 
 
+def _reminder_is_stale(appointment: Appointment, payload: dict[str, object]) -> bool:
+    """Compares the appointment's CURRENT `starts_at` against the source
+    snapshot captured on the outbox payload when this specific reminder
+    was materialized (at `AppointmentService.create`/`reschedule` - see
+    `NotificationOutboxService.enqueue_appointment_event`). A mismatch
+    means the appointment has since been rescheduled to a different
+    time and this specific claimed reminder instance is for a start
+    time that no longer exists.
+
+    Deliberately does NOT gate on raw `appointment.version` equality:
+    `version` is bumped by every mutation (`confirm()`, a metadata
+    update, ...), not only `reschedule()`, so a claimed reminder for an
+    appointment that was simply confirmed after materialization (no
+    change to `starts_at`) must still be eligible to send - version
+    alone would false-positive there. `starts_at` is the one field that
+    actually determines reminder correctness; the payload's own
+    `appointment_version` snapshot is retained for observability/audit
+    only, not as an eligibility gate. Missing snapshot data (e.g. a row
+    enqueued before this fix) is treated as "nothing to compare against"
+    - never stale by absence, only by an actual mismatch."""
+    source_starts_at = payload.get("appointment_starts_at")
+    if not isinstance(source_starts_at, str):
+        return False
+    try:
+        source_dt = datetime.fromisoformat(source_starts_at)
+    except ValueError:
+        return False
+    return appointment.starts_at != source_dt
+
+
 class NotificationDispatchService:
     def __init__(self, db: Session, settings: Settings, transport: NotificationTransport) -> None:
         self._db = db
@@ -60,7 +90,22 @@ class NotificationDispatchService:
         any transport call - if the appointment has since been
         cancelled, or (for a reminder) is no longer in an eligible
         status, this returns False and the caller marks the message
-        SKIPPED without ever calling the transport."""
+        SKIPPED without ever calling the transport.
+
+        For a reminder specifically, a claimed row can also be made
+        STALE without any status change at all: the bulk reschedule/
+        complete/no_show invalidation deliberately never touches a
+        `PROCESSING`/`SENDING` in-flight row (see
+        `NotificationOutboxRepository
+        .cancel_pending_reminders_for_aggregate`), so a reminder claimed
+        just before a reschedule commits must be caught HERE instead -
+        by comparing the appointment's CURRENT version/`starts_at`
+        against the source snapshot recorded on the outbox payload at
+        materialization time (see `NotificationOutboxService
+        .enqueue_appointment_event`). A mismatch means this specific
+        reminder instance is for an appointment state that no longer
+        exists - it is stale even though the appointment itself may
+        still be SCHEDULED/CONFIRMED."""
         if outbox.aggregate_type != "appointment":
             return True
         appointment: Appointment | None = self._appointments.get_by_id(
@@ -71,7 +116,9 @@ class NotificationDispatchService:
         if appointment.status == AppointmentStatus.CANCELLED:
             return False
         if outbox.event_type == "appointment.reminder_due":
-            return appointment.status in _REMINDER_ELIGIBLE_STATUSES
+            if appointment.status not in _REMINDER_ELIGIBLE_STATUSES:
+                return False
+            return not _reminder_is_stale(appointment, outbox.payload)
         return True
 
     def process_claimed_row(self, outbox: NotificationOutbox) -> None:

@@ -487,6 +487,27 @@ begins.
   bounds the residual race window to "claimed, then changed before the
   worker's own re-check ran" — an unavoidable, explicitly-documented
   property of any asynchronous worker, not a correctness bug.
+* **Threat: a stale claimed reminder surviving a reschedule and sending
+  for the old appointment time.** The reschedule/complete/no-show bulk
+  reminder invalidation deliberately never touches an already-claimed
+  row (`PROCESSING` outbox / `SENDING` message — see the in-flight-race
+  threat above), so a reminder claimed just before a reschedule commits
+  is not itself cancelled by that path. `NotificationDispatchService`'s
+  final eligibility re-check closes this gap: immediately before the
+  transport call it compares the appointment's CURRENT `starts_at`
+  against the `appointment_starts_at` snapshot recorded on the outbox
+  payload when the reminder was materialized; a mismatch marks the
+  message `SKIPPED` (never `SENT`, never `CANCELLED`, never retried) and
+  the transport is never called — proven by
+  `test_reschedule_never_cancels_an_in_flight_reminder` (the resumed
+  claim resolves `SKIPPED` with zero transport calls) and
+  `test_stale_retry_scheduled_reminder_becomes_skipped_after_reschedule`.
+  The check compares `starts_at`, never the raw `version` alone — every
+  appointment mutation (including a plain `confirm()`) bumps `version`,
+  so gating on version equality would incorrectly skip an unrelated,
+  still-valid reminder for an appointment that was merely confirmed, not
+  rescheduled (proven by
+  `test_claimed_reminder_with_unchanged_version_and_start_still_sends`).
 * **Threat: template injection / arbitrary code execution via a
   tenant-authored template.** `jinja2.sandbox.SandboxedEnvironment` blocks
   attribute/method access to unsafe objects (confirmed by
