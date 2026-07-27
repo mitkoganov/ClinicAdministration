@@ -127,6 +127,7 @@ class AppointmentRepository:
         notes: str | None,
         created_by_user_id: uuid.UUID,
         patient_id: uuid.UUID | None = None,
+        status: AppointmentStatus | None = None,
     ) -> Appointment:
         appointment = Appointment(
             tenant_id=tenant_id,
@@ -142,6 +143,7 @@ class AppointmentRepository:
             notes=notes,
             created_by_user_id=created_by_user_id,
             version=1,
+            **({"status": status} if status is not None else {}),
         )
         self._db.add(appointment)
         self._db.flush()

@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.models.notification_outbox import STALE_LEASE_MINUTES, NotificationOutbox, OutboxStatus
@@ -53,6 +54,39 @@ class NotificationOutboxRepository:
         self._db.add(outbox)
         self._db.flush()
         return outbox
+
+    def create_if_not_exists(self, outbox: NotificationOutbox) -> NotificationOutbox | None:
+        """`INSERT ... ON CONFLICT (tenant_id, idempotency_key) DO
+        NOTHING RETURNING *` - deliberately NOT insert-then-catch: this
+        call happens inside the SAME transaction as the caller's business
+        mutation (see "Atomic outbox enqueue"), so raising/catching an
+        `IntegrityError` here would force a `rollback()` that also
+        discards the not-yet-committed business mutation. The upsert
+        avoids that entirely - a conflict resolves to `None` (already
+        queued - the intended, safe outcome of a retried request) without
+        ever touching transaction/session state."""
+        stmt = (
+            pg_insert(NotificationOutbox)
+            .values(
+                id=outbox.id if outbox.id is not None else uuid.uuid4(),
+                tenant_id=outbox.tenant_id,
+                aggregate_type=outbox.aggregate_type,
+                aggregate_id=outbox.aggregate_id,
+                event_type=outbox.event_type,
+                idempotency_key=outbox.idempotency_key,
+                payload=outbox.payload,
+                status=outbox.status,
+                available_at=outbox.available_at,
+                attempt_count=outbox.attempt_count,
+                max_attempts=outbox.max_attempts,
+            )
+            .on_conflict_do_nothing(index_elements=["tenant_id", "idempotency_key"])
+            .returning(NotificationOutbox)
+        )
+        result = self._db.execute(stmt)
+        row = result.scalar_one_or_none()
+        self._db.flush()
+        return row
 
     def claim_batch(self, *, batch_size: int, worker_id: str) -> list[NotificationOutbox]:
         """`SELECT ... FOR UPDATE SKIP LOCKED` followed by an atomic
