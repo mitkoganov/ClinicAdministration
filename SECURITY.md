@@ -376,6 +376,23 @@ begins.
   (owner/manager); an unauthorized attempt is a `403`, never silently
   downgraded to "proceed without the override" — confirmed by
   `test_duplicate_override_by_operator_rejected`.
+* **Threat: editing an existing patient's contact/identity fields around
+  the create-path duplicate check.** `PatientService.update` re-runs the
+  same duplicate evaluation (same threshold, same override policy) on the
+  final effective post-patch state whenever a duplicate-relevant field
+  changes, always excluding the patient being edited from its own
+  candidate set — a caller cannot create a clean record and then edit it
+  into a collision that create would have blocked (repair-round fix,
+  confirmed by `test_update_phone_to_match_another_patient_is_blocked`
+  and related tests in `test_patient_lifecycle_and_duplicates.py`).
+* **Threat: an impossible future date of birth distorting records and
+  duplicate matching.** Both create and update reject `date_of_birth`
+  later than the tenant's own local calendar date with `invalid_date_of_
+  birth`, before any duplicate evaluation or persistence.
+* **Threat: no-op archive/reactivate producing misleading audit history.**
+  Archiving an already-archived patient (or reactivating an already-active
+  one) is rejected with `409 invalid_status_transition` — no mutation, no
+  `version` increment, no success audit event.
 * **Threat: a client spoofing an appointment's linked-patient contact
   snapshot.** `AppointmentService.create` derives the snapshot server-side
   from the `Patient` record whenever `patient_id` is supplied — any

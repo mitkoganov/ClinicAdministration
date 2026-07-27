@@ -194,7 +194,11 @@ def update_patient(
     context: TenantContext = Depends(get_tenant_context),
     db: Session = Depends(get_db),
 ) -> _PatientResponse:
-    fields_set = payload.model_fields_set - {"expected_version"}
+    fields_set = payload.model_fields_set - {
+        "expected_version",
+        "duplicate_override",
+        "override_reason",
+    }
     updated = PatientService(db).update(
         context,
         patient_id,
@@ -215,6 +219,8 @@ def update_patient(
         postal_code=payload.postal_code,
         country_code=payload.country_code,
         notes=payload.notes,
+        duplicate_override=payload.duplicate_override,
+        override_reason=payload.override_reason,
     )
     return _serialize(context, updated, _masked_identifiers(db, context.tenant_id, patient_id))
 

@@ -194,6 +194,10 @@ class PatientUpdate(BaseModel):
     postal_code: str | None = Field(default=None, max_length=20)
     country_code: str | None = Field(default=None, min_length=2, max_length=2)
     notes: str | None = Field(default=None, max_length=1000)
+    # Same duplicate-override contract as PatientCreate - see
+    # tasks/current/task.md "Duplicate override" and PatientService.update.
+    duplicate_override: bool = False
+    override_reason: str | None = Field(default=None, max_length=300)
 
     @model_validator(mode="after")
     def _reject_null_required_names(self) -> "PatientUpdate":
@@ -205,7 +209,8 @@ class PatientUpdate(BaseModel):
 
     @model_validator(mode="after")
     def _require_at_least_one_field(self) -> "PatientUpdate":
-        if not (self.model_fields_set - {"expected_version"}):
+        control_fields = {"expected_version", "duplicate_override", "override_reason"}
+        if not (self.model_fields_set - control_fields):
             raise ValueError("At least one field must be provided.")
         return self
 

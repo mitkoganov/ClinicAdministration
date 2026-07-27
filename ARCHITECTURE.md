@@ -796,6 +796,25 @@ above the strong threshold blocks create/update unless the caller is
 `OWNER`/`MANAGER` and supplies an explicit `duplicate_override` + reason
 (audited as `patient.duplicate_override_used`); a lower score surfaces as a
 non-blocking `duplicate_candidates` list. Never cross-tenant.
+`PatientService.update` re-runs this evaluation whenever a
+duplicate-relevant field actually changes (`first_name`/`last_name`/
+`date_of_birth`/`primary_phone`/`secondary_phone`/`email` — never for
+address/notes-only edits), scoring the FINAL effective post-patch state
+(existing value for anything omitted, the new/cleared value for anything
+present in the request) against every other patient, always excluding the
+patient being edited from its own candidate set.
+
+`date_of_birth` (create and update) must not be later than the tenant's
+own local calendar date (`Tenant.timezone`, not UTC) — a future value is
+rejected with `422/409 invalid_date_of_birth` before any duplicate
+evaluation or persistence.
+
+`Patient` lifecycle transitions are strict: `ACTIVE → ARCHIVED` (archive)
+and `ARCHIVED → ACTIVE` (reactivate) are the only two valid moves. Archiving
+an already-archived patient, or reactivating an already-active one, is a
+no-op the service explicitly rejects (`409 invalid_status_transition`) —
+it never silently succeeds, never increments `version`, and never emits a
+success audit event.
 
 ### Authorization and field-level visibility
 

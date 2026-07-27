@@ -14,11 +14,14 @@ from app.core.authorization import (
 )
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError, PatientConflictError
 from app.core.patient_normalization import (
+    FutureDateOfBirthError,
     normalize_country_code,
     normalize_display_text,
     normalize_search_text,
+    validate_date_of_birth_not_future,
 )
 from app.core.tenant_context import TenantContext
+from app.core.timezone import resolve_timezone
 from app.models.appointment import Appointment
 from app.models.patient import Patient, PatientAdministrativeSex, PatientStatus
 from app.repositories.appointment import AppointmentRepository
@@ -27,6 +30,7 @@ from app.repositories.patient_number_counter import (
     PatientNumberCounterRepository,
     format_patient_number,
 )
+from app.repositories.tenant import TenantRepository
 from app.services.patient_duplicate_service import (
     STRONG_THRESHOLD,
     DuplicateCandidate,
@@ -36,6 +40,15 @@ from app.services.patient_duplicate_service import (
 _RESOURCE_TYPE = "patient"
 
 MAX_ARCHIVE_REASON_LENGTH = 300
+
+# Duplicate detection must re-run on update whenever one of these changes -
+# never on address/notes/unrelated metadata (see tasks/current/task.md
+# repair round, Codex finding 1). `preferred_name` is deliberately excluded:
+# `_search_name` (and thus duplicate name-matching) is built from
+# first_name/last_name only, never preferred_name.
+_DUPLICATE_RELEVANT_FIELDS = frozenset(
+    {"first_name", "last_name", "date_of_birth", "primary_phone", "secondary_phone", "email"}
+)
 
 
 def _search_name(first_name: str, last_name: str) -> str:
@@ -49,6 +62,14 @@ class PatientService:
         self._counters = PatientNumberCounterRepository(db)
         self._duplicates = PatientDuplicateService(db)
         self._appointments = AppointmentRepository(db)
+        self._tenants = TenantRepository(db)
+
+    def _tenant_local_today(self, tenant_id: uuid.UUID) -> date:
+        tenant = self._tenants.get_by_id(tenant_id)
+        if tenant is None:
+            raise NotFoundError()
+        tz = resolve_timezone(tenant.timezone)
+        return datetime.now(UTC).astimezone(tz).date()
 
     # --- Reads --------------------------------------------------------
 
@@ -166,6 +187,14 @@ class PatientService:
                     code="insufficient_patient_data",
                 )
 
+            if date_of_birth is not None:
+                try:
+                    validate_date_of_birth_not_future(
+                        date_of_birth, today=self._tenant_local_today(context.tenant_id)
+                    )
+                except FutureDateOfBirthError as exc:
+                    raise PatientConflictError(str(exc), code="invalid_date_of_birth") from exc
+
             candidates = self._duplicates.find_candidates(
                 context.tenant_id,
                 first_name=first_name,
@@ -250,6 +279,8 @@ class PatientService:
         postal_code: str | None,
         country_code: str | None,
         notes: str | None,
+        duplicate_override: bool = False,
+        override_reason: str | None = None,
     ) -> Patient:
         existing = self._repo.get_by_id(context.tenant_id, patient_id)
         if existing is None:
@@ -280,6 +311,13 @@ class PatientService:
                     normalize_display_text(preferred_name) if preferred_name else None
                 )
             if "date_of_birth" in fields_set:
+                if date_of_birth is not None:
+                    try:
+                        validate_date_of_birth_not_future(
+                            date_of_birth, today=self._tenant_local_today(context.tenant_id)
+                        )
+                    except FutureDateOfBirthError as exc:
+                        raise PatientConflictError(str(exc), code="invalid_date_of_birth") from exc
                 values["date_of_birth"] = date_of_birth
             if "administrative_sex" in fields_set:
                 values["administrative_sex"] = administrative_sex
@@ -316,6 +354,63 @@ class PatientService:
                 new_first = str(values.get("first_name", existing.first_name))
                 new_last = str(values.get("last_name", existing.last_name))
                 values["search_name_normalized"] = _search_name(new_first, new_last)
+
+            # Duplicate detection must re-run on update whenever a
+            # duplicate-relevant field actually changes - using the FINAL
+            # effective state (existing value for anything omitted, the
+            # new/cleared value for anything in `fields_set`), never the
+            # raw request payload alone (see repair-round Codex finding 1).
+            # The patient being edited is explicitly excluded from its own
+            # candidate set.
+            strong_update_candidates: list[DuplicateCandidate] = []
+            if fields_set & _DUPLICATE_RELEVANT_FIELDS:
+                effective_first_name = str(values.get("first_name", existing.first_name))
+                effective_last_name = str(values.get("last_name", existing.last_name))
+                effective_dob: date | None = (
+                    values["date_of_birth"]  # type: ignore[assignment]
+                    if "date_of_birth" in values
+                    else existing.date_of_birth
+                )
+                effective_primary_phone: str | None = (
+                    values["primary_phone"]  # type: ignore[assignment]
+                    if "primary_phone" in values
+                    else existing.primary_phone
+                )
+                effective_secondary_phone: str | None = (
+                    values["secondary_phone"]  # type: ignore[assignment]
+                    if "secondary_phone" in values
+                    else existing.secondary_phone
+                )
+                effective_email: str | None = (
+                    values["email"]  # type: ignore[assignment]
+                    if "email" in values
+                    else existing.email
+                )
+
+                update_candidates = self._duplicates.find_candidates(
+                    context.tenant_id,
+                    first_name=effective_first_name,
+                    last_name=effective_last_name,
+                    primary_phone=effective_primary_phone,
+                    secondary_phone=effective_secondary_phone,
+                    email=effective_email,
+                    date_of_birth=effective_dob,
+                    exclude_patient_id=patient_id,
+                )
+                strong_update_candidates = [
+                    c for c in update_candidates if c.score >= STRONG_THRESHOLD
+                ]
+                if strong_update_candidates and not duplicate_override:
+                    raise PatientConflictError(
+                        "A likely duplicate patient already exists in this clinic.",
+                        code="patient_duplicate_warning",
+                    )
+                if strong_update_candidates and duplicate_override:
+                    require_role(context, PATIENT_DUPLICATE_OVERRIDE_ROLES)
+                    if not override_reason or not override_reason.strip():
+                        raise ConflictError(
+                            "override_reason is required when overriding a duplicate warning."
+                        )
         except (ForbiddenError, ConflictError):
             self._audit(context, "patient.updated", AuditOutcome.REJECTED, patient_id)
             raise
@@ -335,6 +430,10 @@ class PatientService:
             )
 
         self._db.commit()
+        if strong_update_candidates and duplicate_override:
+            self._audit(
+                context, "patient.duplicate_override_used", AuditOutcome.SUCCESS, updated.id
+            )
         if contact_fields_changed:
             self._audit(context, "patient.contact_updated", AuditOutcome.SUCCESS, updated.id)
         self._audit(context, "patient.updated", AuditOutcome.SUCCESS, updated.id)
@@ -350,10 +449,24 @@ class PatientService:
         *,
         archive_reason: str | None,
     ) -> Patient:
+        existing = self._repo.get_by_id(context.tenant_id, patient_id)
+        if existing is None:
+            self._audit(context, "patient.archived", AuditOutcome.REJECTED, patient_id)
+            raise NotFoundError()
+
         try:
             require_role(context, PATIENT_LIFECYCLE_ROLES)
             if archive_reason is not None and len(archive_reason) > MAX_ARCHIVE_REASON_LENGTH:
                 raise ConflictError("archive_reason is too long.")
+            # No-op/invalid transition: an already-archived patient cannot
+            # be archived again - a controlled 409, never a silent success
+            # that would emit a misleading audit event and churn `version`
+            # (see repair-round Codex finding 3).
+            if existing.status != PatientStatus.ACTIVE:
+                raise PatientConflictError(
+                    "This patient is already archived.",
+                    code="invalid_status_transition",
+                )
         except (ForbiddenError, ConflictError):
             self._audit(context, "patient.archived", AuditOutcome.REJECTED, patient_id)
             raise
@@ -383,9 +496,22 @@ class PatientService:
     def reactivate(
         self, context: TenantContext, patient_id: uuid.UUID, expected_version: int
     ) -> Patient:
+        existing = self._repo.get_by_id(context.tenant_id, patient_id)
+        if existing is None:
+            self._audit(context, "patient.reactivated", AuditOutcome.REJECTED, patient_id)
+            raise NotFoundError()
+
         try:
             require_role(context, PATIENT_LIFECYCLE_ROLES)
-        except ForbiddenError:
+            # No-op/invalid transition: an already-active patient cannot
+            # be reactivated again - see `archive`'s identical rationale
+            # above (repair-round Codex finding 3).
+            if existing.status != PatientStatus.ARCHIVED:
+                raise PatientConflictError(
+                    "This patient is already active.",
+                    code="invalid_status_transition",
+                )
+        except (ForbiddenError, ConflictError):
             self._audit(context, "patient.reactivated", AuditOutcome.REJECTED, patient_id)
             raise
 

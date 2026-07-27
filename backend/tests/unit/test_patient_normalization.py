@@ -1,7 +1,13 @@
+from datetime import date
+
+import pytest
+
 from app.core.patient_normalization import (
+    FutureDateOfBirthError,
     normalize_country_code,
     normalize_display_text,
     normalize_search_text,
+    validate_date_of_birth_not_future,
 )
 
 
@@ -30,3 +36,22 @@ def test_search_text_does_not_mutate_display_value():
 
 def test_country_code_uppercased():
     assert normalize_country_code(" bg ") == "BG"
+
+
+def test_dob_today_is_allowed():
+    today = date(2026, 7, 24)
+    validate_date_of_birth_not_future(today, today=today)  # must not raise
+
+
+def test_dob_past_is_allowed():
+    validate_date_of_birth_not_future(date(1990, 1, 1), today=date(2026, 7, 24))  # must not raise
+
+
+def test_dob_tomorrow_is_rejected():
+    with pytest.raises(FutureDateOfBirthError):
+        validate_date_of_birth_not_future(date(2026, 7, 25), today=date(2026, 7, 24))
+
+
+def test_dob_far_future_is_rejected():
+    with pytest.raises(FutureDateOfBirthError):
+        validate_date_of_birth_not_future(date(2099, 1, 1), today=date(2026, 7, 24))

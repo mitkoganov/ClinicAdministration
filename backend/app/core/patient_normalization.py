@@ -5,6 +5,7 @@ Unicode NFKC), never written back over the display value."""
 
 import re
 import unicodedata
+from datetime import date
 
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -26,3 +27,15 @@ def normalize_search_text(value: str) -> str:
 
 def normalize_country_code(value: str) -> str:
     return value.strip().upper()
+
+
+class FutureDateOfBirthError(ValueError):
+    """Raised by `validate_date_of_birth_not_future` - a pure, injectable-
+    `today` check so callers never depend on an untestable wall-clock
+    `date.today()` inside a service method (see MED-006 repair round,
+    Codex finding 2: 'Future date_of_birth')."""
+
+
+def validate_date_of_birth_not_future(value: date, *, today: date) -> None:
+    if value > today:
+        raise FutureDateOfBirthError("date_of_birth cannot be in the future.")
