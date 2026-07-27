@@ -45,6 +45,8 @@ import {
   type ClinicRoom,
 } from "../lib/calendar-api";
 import { listPatients } from "../lib/patients-api";
+import { canViewNotificationHistory } from "../lib/notifications-policy";
+import { NotificationHistoryPanel } from "../components/notification-history-panel";
 import { IdentityBanner } from "../settings/identity-banner";
 import { SessionStatus } from "../settings/session-status";
 
@@ -545,6 +547,7 @@ function AppointmentCard({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showReschedule, setShowReschedule] = useState(false);
+  const [showNotifications, setShowNotifications] = useState(false);
 
   const policyCtx = {
     viewerRole,
@@ -633,9 +636,18 @@ function AppointmentCard({
             Cancel
           </button>
         )}
+        {canViewNotificationHistory(viewerRole) && (
+          <button type="button" onClick={() => setShowNotifications((v) => !v)}>
+            {showNotifications ? "Hide notifications" : "Notifications"}
+          </button>
+        )}
       </div>
 
       {error && <p role="alert">{error}</p>}
+
+      {showNotifications && (
+        <NotificationHistoryPanel appointmentId={appointment.id} viewerRole={viewerRole} />
+      )}
 
       {showReschedule && (
         <RescheduleForm
