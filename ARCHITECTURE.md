@@ -418,12 +418,18 @@ All under `/api/v1/auth` (`backend/app/api/auth.py`):
 
 ### Known limitations
 
-* **No email delivery exists.** Password-reset and invitation tokens are
-  generated and stored server-side, but nothing sends the email
-  containing the reset/invitation link — this slice stops at "the backend
-  can issue and validate the token," matching the same
-  provision-not-invite pattern already documented for MED-003 staff
-  additions. Do not claim otherwise in operator-facing text.
+* **No email delivery for password-reset or invitation links.**
+  Password-reset and invitation tokens are generated and stored
+  server-side, but nothing sends the email containing the reset/
+  invitation link — this slice stops at "the backend can issue and
+  validate the token," matching the same provision-not-invite pattern
+  already documented for MED-003 staff additions. MED-007 (see
+  "Appointment workflow and notifications") later builds a real
+  notification delivery **pipeline**, but only for appointment-lifecycle
+  events — password-reset/invitation links are a separate, unrelated
+  code path that was never integrated with it, and still have zero
+  delivery mechanism of any kind. Do not claim otherwise in
+  operator-facing text.
 * **No MFA, no SSO.** Login is single-factor, password-only.
 * **No production deployment/observability work.** Session/cookie config
   is fail-closed by default, but rollout, secret rotation, and monitoring
@@ -679,8 +685,11 @@ this slice) so the frontend never has to guess it.
   dedicated profile, specialty, or display-name concept, so the UI shows a
   raw user id wherever a provider is referenced (consistent with the
   existing MED-003 staff roster, which has the same limitation).
-* No notification delivery (appointment confirmations/reminders) — matches
-  the "no email delivery exists" limitation already documented for MED-004.
+* Notification delivery is now a real, tested pipeline (outbox, worker,
+  retry, templates, preferences — see "Appointment workflow and
+  notifications"), added in MED-007 after this section was first written.
+  No real/production email or SMS provider is wired up — every message
+  goes through a safe, non-network development transport.
 * Buffer-vs-buffer and `CalendarBlock`-vs-`Appointment` race protection is
   service-layer only, not database-enforced (see "Buffer strategy" above)
   — this matches task.md's own explicit "Concurrency strategy" section
@@ -869,6 +878,216 @@ semantics, extended rather than replaced).
   is a manual-review marker only; a true merge (appointment reassignment,
   full audit trail, undo policy) is explicit future scope.
 
+## Appointment workflow and notifications
+
+**[implemented — MED-007, foundation]** A production-oriented (real,
+tested end-to-end) notification **pipeline** for the appointment
+lifecycle — settings, patient communication preferences, templates, a
+transactional outbox, a background worker, and delivery tracking — built
+entirely on top of the existing MED-005 appointment lifecycle and MED-006
+patient registry. It does **not** wire up a real production SMS/email
+provider: every message, in every environment this task configures, goes
+through a safe, non-network development transport
+(`app.services.notification_transport.CaptureNotificationTransport`).
+
+### Domain model
+
+`TenantNotificationSettings` (`backend/app/models/notification_settings.py`)
+— exactly one row per tenant (the same shape as `PatientNumberCounter`,
+but created eagerly via an idempotent get-or-create rather than lazily),
+holding channel toggles, `automatic_confirmation_enabled`, retry/backoff
+tuning, and `default_locale`. No provider credential of any kind is
+stored here or anywhere else in the database — provider secrets, if a
+real provider is ever added, belong in `Settings` (environment/secret-
+manager configuration) exclusively, following the exact precedent MED-006
+already established for its encryption keys.
+
+`PatientCommunicationPreference`
+(`backend/app/models/patient_communication_preference.py`) — a
+**separate** table (not columns on `Patient`), one row per patient,
+mirroring `PatientIdentifier`'s own "why a separate table" rationale
+exactly. This is a **transactional communication preference record,
+never a marketing-consent system** — there is no subscribe/unsubscribe-
+to-newsletter field and no bulk-send eligibility flag anywhere in this
+codebase. If no row exists yet for a patient, the service layer treats
+that as "all defaults enabled" — never a hard failure.
+
+`AppointmentReminderRule` (`backend/app/models/reminder_rule.py`) —
+tenant-scoped `(channel, offset_minutes)` rules, `offset_minutes` bounded
+`[15, 43200]` (15 minutes to 30 days — a deliberate ceiling comfortably
+inside the existing `MAX_BOOKING_HORIZON_DAYS = 365`), with a partial
+unique index so only one *active* rule may exist per `(tenant, channel,
+offset_minutes)` — a disabled historical rule never blocks a new one.
+
+`NotificationTemplate` (`backend/app/models/notification_template.py`) —
+tenant/channel/event/locale-scoped overrides of a small, hardcoded
+`bg-BG` **application-level default template set**
+(`app.services.notification_default_templates`) — deliberately **not** a
+migration-inserted seed row, so every tenant always has *something* to
+render even before any admin customizes anything.
+
+`NotificationOutbox` (`backend/app/models/notification_outbox.py`) — the
+transactional outbox row, inserted in the **same DB transaction** as the
+appointment mutation that triggers it. `idempotency_key` is enforced
+unique per tenant by a DB constraint
+(`uq_notification_outbox_tenant_idempotency_key`) — never an
+application-only `exists()` check. This is the first use of `FOR UPDATE
+SKIP LOCKED` in this codebase (`app.repositories.notification_outbox
+.NotificationOutboxRepository.claim_batch`), extending — not
+contradicting — the existing plain-`FOR UPDATE` precedent in
+`PatientRepository.get_by_id_for_update`.
+
+`NotificationMessage` (`backend/app/models/notification_message.py`) —
+the immutable logical send record, created at enqueue time in the same
+transaction as its outbox row. `destination_ciphertext` is a versioned
+AEAD envelope (reusing `app.core.identifier_encryption` **verbatim**,
+pure and framework-free, no changes needed) under a **dedicated**
+`notification_destination_encryption_key`/`_key_id`/
+`notification_destination_lookup_hmac_key` key set — never the
+patient-identifier keys, matching this codebase's established
+key-separation-across-domains precedent. `destination_masked` (reusing
+`app.core.identifier_masking.mask_identifier` verbatim) is the only form
+of the destination any API response ever returns. Rendered
+`subject_rendered`/`body_rendered` **are** persisted (a later template
+edit must never retroactively change a historical record's content) and
+are protected by role-based field-level authorization
+(`NOTIFICATION_BODY_VISIBLE_ROLES`), not a separate encryption layer —
+unlike a raw national identifier, an authorized staff member
+investigating a delivery issue legitimately needs to see it.
+
+`NotificationDeliveryAttempt`
+(`backend/app/models/notification_delivery_attempt.py`) — one row per
+transport-send attempt. Never persists a raw provider response body,
+credentials, auth headers, or the full destination.
+
+### Destination source policy
+
+At enqueue time, the service resolves the **current** destination — the
+linked `Patient.email`/`Patient.primary_phone` if `Appointment.patient_id`
+is set, otherwise the appointment's own contact snapshot
+(`patient_email`/`patient_phone`) — and **snapshots** that value into the
+`NotificationMessage` row. Sending never re-resolves the destination at
+the last moment; a historical delivery record is immutable even if the
+patient's contact info changes afterward. This mirrors MED-006's own
+appointment-snapshot policy exactly (copy once at the triggering moment,
+never retroactively rewritten).
+
+### Template rendering security
+
+`app.core.notification_rendering` uses `jinja2`'s `SandboxedEnvironment`
+with `StrictUndefined` (any variable referenced by a template that is not
+in the explicit allowlist-derived context raises immediately, at
+save/validation time, never deferred to send time), an explicit
+context built only from the allowlisted keys
+(`patient_display_name`/`appointment_date`/`appointment_time`/
+`provider_display_name`/`room_name`/`service_type_name`/
+`tenant_display_name`/`cancellation_reason_category`/
+`previous_appointment_date`/`previous_appointment_time` — never `vars()`
+or arbitrary object traversal), no `FileSystemLoader` (templates render
+from a string via `env.from_string`), and autoescape enabled for `EMAIL`
+only. `jinja2>=3.1` is the one new backend dependency this task adds.
+`provider_display_name` honestly resolves to a bare user id today — this
+codebase has no practitioner-profile module yet (see "Appointments and
+calendar" "Known limitations").
+
+### Reminder due-time math
+
+Due time = `appointment.starts_at - timedelta(minutes=rule.offset_minutes)`,
+computed and persisted as a UTC-aware `datetime` — DST-safe by
+construction, since subtracting minutes from an aware UTC instant is
+unambiguous regardless of daylight-saving transitions. DST only matters
+when *rendering* a local date/time inside a message (via
+`app.core.timezone.resolve_timezone`), which this math never needs.
+Reminders are **materialized** (Option A) at appointment create/
+reschedule time, in the same transaction as the mutation — a secondary
+periodic reconciliation pass (part of the worker) exists only for
+recovery (e.g. a reminder rule created after an appointment already
+existed), never as the primary generation path.
+
+### Worker architecture
+
+A DB-backed worker (`backend/app/worker.py`, `python -m app.worker`) — no
+Redis/Celery/RQ/ARQ dependency, matching the "PostgreSQL is the source of
+truth, Redis is only ever an optional non-load-bearing optimization"
+principle this codebase's login rate-limiter already established.
+`NotificationWorkerService` polls in bounded batches
+(`NotificationOutboxRepository.claim_batch`, `FOR UPDATE SKIP LOCKED`),
+processes each claimed row via `NotificationDispatchService` (re-checks
+the appointment's current status immediately before any transport call —
+marks the message `SKIPPED`, never sends, if it was since cancelled or
+is no longer reminder-eligible), sleeps a short fixed interval, and runs
+a periodic stale-lease reconciliation pass (`recover_stale_leases` —
+resets a `PROCESSING` row whose lease exceeded `STALE_LEASE_MINUTES` back
+to `PENDING` without resetting `attempt_count`) on a longer cadence than
+the main claim loop. Shuts down gracefully on `SIGTERM` — finishes the
+current batch, never claims a new one. An opt-in `worker` service exists
+in `docker-compose.yml` (`profiles: ["worker"]`, mirroring
+`postgres-test`'s own `profiles: ["test"]` precedent).
+
+Retry: exponential backoff (`retry_backoff_base_seconds * 2 **
+(attempt_count - 1)`, capped at `MAX_RETRY_BACKOFF_SECONDS`, with a
+nice-to-have jitter — never a correctness requirement), bounded by
+`TenantNotificationSettings.max_retry_attempts` (copied onto the outbox
+row at enqueue time, so a later settings change never retroactively
+alters an in-flight row's contract). A `PERMANENT_FAILURE`, or exhausting
+`max_attempts`, moves the row/message to a terminal `FAILED` state — a
+human may still trigger a manual resend, which is a **new** logical send
+via the same outbox/idempotency path, never a resumption of the exhausted
+attempt chain.
+
+**Crash safety, stated honestly**: this foundation provides
+at-least-once delivery-attempt processing and best-effort exactly-once
+*logical message creation* (guaranteed by the idempotency unique
+constraint) — it does **not** and cannot guarantee exactly-once
+*external* delivery, since a crash between "provider call succeeded" and
+"DB status update committed" is possible with any transport that doesn't
+itself support an idempotency key the caller can re-present. The
+development transport used in this task is itself idempotent-safe in
+practice (a DB/in-memory capture, never a real network call); a future
+real-provider integration should forward the message's own id as the
+provider's own idempotency key if that provider supports one.
+
+### Authorization matrix
+
+`app.core.authorization`'s `NOTIFICATION_SETTINGS_READ_ROLES`/
+`_WRITE_ROLES`, `NOTIFICATION_TEMPLATE_READ_ROLES`/`_WRITE_ROLES`,
+`NOTIFICATION_HISTORY_READ_ROLES`, `NOTIFICATION_SEND_ROLES`,
+`NOTIFICATION_BODY_VISIBLE_ROLES`, `REMINDER_RULE_READ_ROLES`/
+`_WRITE_ROLES`, `NOTIFICATION_PREFERENCE_WRITE_ROLES` — over the same five
+real `MembershipRole` values every other domain uses. `CONTENT_EDITOR`
+gets template read/write **only** — no destination, no history, no send
+authority, no PII — a narrow, deliberate exception to the "CONTENT_EDITOR
+has zero PII access" pattern MED-006 established, because template
+*content* (subject/body with placeholder variables, never a rendered
+instance with real PII) is not patient data. `AUDITOR` sees masked
+destinations and redacted history (no rendered body), mirroring
+`CALENDAR_CONTACT_VISIBLE_ROLES`/`PATIENT_CONTACT_VISIBLE_ROLES`
+excluding `AUDITOR` for the identical reason.
+
+### Known limitations
+
+* No real production SMS/email provider is wired up, in any environment
+  this task configures by default — every message goes through the safe,
+  non-network `CaptureNotificationTransport`. `Settings.notification_
+  transport_mode`/`notification_provider_*` exist only so a future task
+  can add a real transport without touching the outbox/worker/message
+  model layer.
+* No quiet-hours scheduling, no multi-version template history (a plain
+  versioned-overwrite via optimistic locking is this foundation's chosen
+  approach), no destination lookup-hash index (add only if a concrete
+  future need requires exact-match destination search) — all explicit,
+  documented future scope, not accidental gaps.
+* No guaranteed exactly-once external delivery (see "Crash safety"
+  above) — an honest, permanent limitation of any at-least-once worker
+  against a transport without its own idempotency-key support, not
+  specific to this foundation.
+* A manual resend of an already-manually-resent message
+  (`notification.manual_resend` resent again) has no template to render
+  against (template resolution falls back to the ORIGINAL semantic event
+  type, which a resend-of-a-resend does not carry) — it fails closed
+  (silently not re-enqueued) rather than crashing; a documented, narrow
+  foundation-level edge case.
+
 ## Deterministic business services
 
 **[implemented — MED-005, partial]** `app.services.appointment_service`,
@@ -963,7 +1182,7 @@ handing a conversation to a human operator without losing context.
 | knowledge base | Clinic-specific FAQ / policy content for AI-assisted responses    |
 | conversations  | Patient/staff conversational sessions, human handover              |
 | policy engine  | Deterministic evaluation of business/booking policies (the appointment/schedule services above are the first deterministic service functions — see "Deterministic business services") |
-| notifications  | Email/SMS/push delivery for appointment and account events         |
+| notifications  | Email/SMS/push delivery for appointment and account events (pipeline implemented — see "Appointment workflow and notifications"; no real/production provider, no push, no account-event integration yet) |
 | audit          | Immutable, persistent audit log (an interim structured-logging adapter exists — see "Audit-event flow" above) |
 | analytics      | Aggregated, tenant-scoped operational reporting                    |
 

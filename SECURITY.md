@@ -428,6 +428,114 @@ begins.
   foundation slice — see `ARCHITECTURE.md` → "Patient registry" → "Known
   limitations".
 
+## Notifications threat model (MED-007)
+
+* **Threat: destination exposure at rest (database compromise).**
+  `notification_messages.destination_ciphertext` is an authenticated
+  AES-256-GCM envelope (the same `app.core.identifier_encryption` module
+  MED-006 already proved, reused verbatim) under a **dedicated**
+  `notification_destination_encryption_key`/`_key_id` pair — never the
+  patient-identifier keys, so a compromise of one key set never
+  compromises the other. No plaintext destination column exists anywhere
+  on this table, confirmed by
+  `test_create_enqueues_exactly_one_outbox_row_and_message` asserting the
+  literal destination string is absent from the persisted ciphertext.
+* **Threat: destination exposure in transit/at the API boundary.** Every
+  API response returns only `destination_masked` (last-4-visible, via
+  `app.core.identifier_masking.mask_identifier`) — no response schema
+  (`NotificationMessageRestrictedRead`/`NotificationMessageDetailRead`)
+  carries `destination_ciphertext` as an attribute at all, so an
+  accidental future serialization change cannot leak it.
+* **Threat: destination or rendered-body exposure in logs/audit.** Every
+  `emit_audit_event` call site across the notification services passes
+  only ids/enums/timestamps — confirmed by direct grep finding zero
+  `destination`/`body_rendered`/`patient_email`/`patient_phone` references
+  anywhere near an `AuditEvent` construction. The development transport
+  (`CaptureNotificationTransport`) never writes to stdout/stderr and never
+  records the destination or body in its in-memory capture structure.
+* **Threat: duplicate send via a retried API request or a crashed
+  worker's retry.** A DB unique constraint
+  (`uq_notification_outbox_tenant_idempotency_key`), never an
+  application-only `exists()` check, enforced via `INSERT ... ON CONFLICT
+  DO NOTHING RETURNING` (never insert-then-catch, which would force a
+  `rollback()` discarding the caller's own not-yet-committed business
+  mutation) — proven by
+  `test_duplicate_confirm_retry_creates_exactly_one_outbox_row`.
+* **Threat: worker double-claim (two workers processing the same row).**
+  `FOR UPDATE SKIP LOCKED` (the first use of that clause in this
+  codebase) makes a row already locked by another transaction simply
+  invisible to a second worker's claim query, rather than blocking on
+  it — proven under two real, separately-synchronized DB connections by
+  `test_two_workers_claiming_concurrently_never_overlap`, and again at
+  the full worker-service level (20 rows, two independent
+  `NotificationWorkerService` instances/transports/threads, zero
+  duplicate/lost sends) by
+  `test_two_workers_never_double_send_the_same_message`.
+* **Threat: a stale lease (crashed worker) blocking a message forever.**
+  A periodic reconciliation pass resets a `PROCESSING` row whose
+  `locked_at` exceeds `STALE_LEASE_MINUTES` back to `PENDING` — without
+  resetting `attempt_count` (a crashed attempt still counts toward the
+  bound) — proven by
+  `test_stale_lease_recovery_resets_status_without_touching_attempt_count`.
+* **Threat: a worker sending to an appointment that was cancelled between
+  claim and send.** `NotificationDispatchService` re-checks the
+  appointment's current status immediately before any transport call —
+  marks the message `SKIPPED` (never `CANCELLED` — no human/system
+  explicitly cancelled *this* message) and makes no transport call at
+  all — proven by
+  `test_claimed_then_cancelled_appointment_is_skipped_not_sent`. This
+  bounds the residual race window to "claimed, then changed before the
+  worker's own re-check ran" — an unavoidable, explicitly-documented
+  property of any asynchronous worker, not a correctness bug.
+* **Threat: template injection / arbitrary code execution via a
+  tenant-authored template.** `jinja2.sandbox.SandboxedEnvironment` blocks
+  attribute/method access to unsafe objects (confirmed by
+  `test_sandboxed_environment_blocks_attribute_traversal` attempting a
+  `__subclasses__`-style escape), `StrictUndefined` rejects any variable
+  reference outside the explicit allowlist at save time, and no
+  `FileSystemLoader` exists (templates render from a string only) — so
+  there is no filesystem or network access reachable from template
+  content, ever.
+* **Threat: arbitrary-recipient abuse (staff messaging an unrelated
+  phone/email through this system).** No endpoint, schema, or service
+  method anywhere accepts a caller-supplied destination — every send
+  uses the snapshotted/current eligible destination per the destination-
+  source policy; `NotificationManagementService`'s manual send/resend
+  methods only ever resolve the destination from the appointment's own
+  linked patient or contact snapshot, never from request input.
+* **Threat: this system being repurposed into a marketing/bulk-send
+  path.** No endpoint accepts a caller-supplied recipient list, no model
+  has a marketing-consent or bulk-eligibility field, and
+  `PatientCommunicationPreference` is explicitly documented and tested as
+  a transactional-only concept (`test_get_or_create_returns_defaults`
+  asserts no `marketing`/`newsletter` key ever appears in the API
+  response).
+* **Threat: cross-tenant notification-history leakage.** Every
+  repository method used by `NotificationHistoryService` is tenant-scoped
+  in a single query (never unscoped-then-compare); a cross-tenant
+  message/appointment lookup is a `404`, never a `403`, the same
+  IDOR-prevention rule every other domain in this codebase follows —
+  proven by `test_notification_detail_and_cross_tenant_404`.
+* **Threat: rendered-body/delivery-error exposure to a role that
+  shouldn't see it.** `AUDITOR` gets masked destinations and no rendered
+  body (`NotificationMessageRestrictedRead` — the field is entirely
+  absent, not null-filled) via the same centralized-serializer chokepoint
+  pattern `app.api.appointments`/`app.api.patients` already established —
+  proven by `test_appointment_history_masks_body_for_auditor`.
+  `CONTENT_EDITOR` has template read/write only — zero destination,
+  history, or send access, confirmed by
+  `test_content_editor_has_no_history_access`.
+* **Known, accepted limitation: no guaranteed exactly-once external
+  delivery.** At-least-once delivery-attempt processing, best-effort
+  exactly-once *logical message creation* (guaranteed by the idempotency
+  constraint) — never claimed as exactly-once *external* send, since a
+  crash between "provider call succeeded" and "DB status update
+  committed" is possible with any transport lacking its own
+  idempotency-key support. The development transport used by this task
+  is itself idempotent-safe in practice (a capture, never a real network
+  call), so this is forward-looking documentation for a future real
+  provider, not an active gap today.
+
 ## Logging
 
 * Logging is structured (not free-text patient data).
@@ -486,9 +594,14 @@ begins.
 ## Authentication known limitations
 
 * No email delivery exists for password-reset or invitation links — the
-  backend issues and validates tokens, but nothing sends the email. Do not
-  claim email delivery, MFA, or SSO exist anywhere in operator-facing
-  material until they are actually implemented.
+  backend issues and validates tokens, but nothing sends the email.
+  MED-007 (see "Notifications threat model (MED-007)" above) later builds
+  a real notification delivery pipeline, but strictly for appointment-
+  lifecycle events through its own outbox/worker/template stack —
+  password-reset and invitation links are a separate, unrelated code
+  path that was never wired into it, and still have no delivery mechanism
+  of any kind. Do not claim email delivery, MFA, or SSO exist anywhere in
+  operator-facing material until they are actually implemented.
 * No production deployment, secret-rotation, or monitoring work has been
   done for the auth subsystem specifically; this remains foundation-stage
   code pending a real threat-model review before real patient data.

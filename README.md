@@ -242,6 +242,70 @@ and [SECURITY.md](SECURITY.md) → "Patient registry threat model".
    an administrative identity/contact registry, not an electronic
    medical record — no clinical data of any kind is modeled here.
 
+## Appointment workflow and notifications (local testing)
+
+The backend now has a real notification delivery **pipeline** for the
+appointment lifecycle (settings, patient communication preferences,
+templates, a transactional outbox, a background worker, delivery
+tracking) — see [ARCHITECTURE.md](ARCHITECTURE.md) → "Appointment
+workflow and notifications" and [SECURITY.md](SECURITY.md) →
+"Notifications threat model (MED-007)". **No real/production email or
+SMS provider is wired up** — every message, in every environment this
+task configures, goes through a safe, non-network development transport.
+
+1. Run migrations (adds `tenant_notification_settings`,
+   `patient_communication_preferences`, `appointment_reminder_rules`,
+   `notification_templates`, `notification_outbox`,
+   `notification_messages`, `notification_delivery_attempts`):
+   ```powershell
+   cd backend
+   .venv\Scripts\python -m alembic upgrade head
+   ```
+2. Destination encryption requires two secrets —
+   `NOTIFICATION_DESTINATION_ENCRYPTION_KEY` and
+   `NOTIFICATION_DESTINATION_LOOKUP_HMAC_KEY` (both base64-encoded
+   32-byte values; see `.env.example`) — **separate** from the
+   patient-identifier keys above, never reused. The placeholder values
+   there are an obviously-insecure all-zero key, accepted **only** when
+   `ENVIRONMENT=development` or `ENVIRONMENT=test`; any other
+   environment must generate real values (e.g. `openssl rand -base64 32`
+   for each, twice) or every notification-enqueue operation fails closed
+   with `notification_encryption_unavailable`.
+3. Start the backend and frontend, sign in (or use the development
+   identity headers), then open `/settings/notifications` for tenant
+   channel/policy settings, `/settings/reminder-rules` for reminder
+   configuration, and `/settings/notification-templates` for template
+   management (the only `/settings/*` page `CONTENT_EDITOR` can reach).
+   The `/calendar` appointment detail gains a "Notifications" panel
+   (status/channel/masked destination/manual send/resend/cancel); a
+   patient's `/patients/{id}` profile gains a "Communication
+   preferences" section.
+4. To run the worker locally (claims due outbox rows, applies retry/
+   backoff, records delivery attempts):
+   ```powershell
+   cd backend
+   .venv\Scripts\python -m app.worker
+   ```
+   or, via Docker Compose (opt-in only, mirroring `postgres-test`'s own
+   `profiles: ["test"]` pattern):
+   ```powershell
+   docker compose --profile worker up -d worker
+   ```
+5. To inspect what the development transport "sent": the default
+   `CaptureNotificationTransport` is an in-memory structure
+   (`app.services.notification_transport.CaptureNotificationTransport
+   .sent`) — inspect it directly in a Python shell/test, or query the
+   `notification_messages`/`notification_delivery_attempts` tables
+   (`status`, `channel`, `event_type`, `destination_masked`,
+   `sanitized_error` — never a raw destination or provider response).
+   There is no console/stdout log of sent notifications by default (the
+   capture transport never writes to stdout/stderr, to avoid leaking
+   destination/body data into process logs).
+6. This foundation stage has **no real production SMS/email provider**,
+   **no push notifications**, and **no quiet-hours scheduling** — see
+   ARCHITECTURE.md's "Appointment workflow and notifications" → "Known
+   limitations" for the full list.
+
 ## Running tests
 
 Tests are split into two pytest markers: unit tests (no database
