@@ -66,6 +66,32 @@ class Settings(BaseSettings):
         default=_INSECURE_DEFAULT_PATIENT_IDENTIFIER_KEY
     )
 
+    # --- MED-007: notification destination encryption -------------------
+    # SEPARATE secrets from the patient-identifier keys above (key
+    # separation across unrelated domains is the established precedent -
+    # see resolve_notification_destination_keys below). The lookup HMAC key
+    # is provisioned even though this foundation does not yet add a lookup
+    # column, so a future concrete lookup need can be wired in without a
+    # new secret/rotation exercise.
+    notification_destination_encryption_key: str = Field(
+        default=_INSECURE_DEFAULT_PATIENT_IDENTIFIER_KEY
+    )
+    notification_destination_encryption_key_id: int = Field(default=1, ge=0, le=255)
+    notification_destination_lookup_hmac_key: str = Field(
+        default=_INSECURE_DEFAULT_PATIENT_IDENTIFIER_KEY
+    )
+
+    # --- MED-007: notification transport/provider configuration ---------
+    # No provider SDK is added in this task - these fields exist purely so
+    # a future task can wire in a real transport by adding a new
+    # NotificationTransport implementation and flipping
+    # notification_transport_mode, without touching the outbox/worker/
+    # message model layer at all. See app.services.notification_transport.
+    notification_transport_mode: str = Field(default="development_capture")
+    notification_provider_name: str | None = Field(default=None)
+    notification_provider_enabled: bool = Field(default=False)
+    notification_provider_timeout_seconds: int = Field(default=10)
+
     @model_validator(mode="after")
     def _validate_cookie_security(self) -> "Settings":
         if not self.session_cookie_secure and self.environment != "development":
@@ -95,7 +121,12 @@ class Settings(BaseSettings):
             )
         return self
 
-    @field_validator("patient_identifier_encryption_key", "patient_identifier_lookup_hmac_key")
+    @field_validator(
+        "patient_identifier_encryption_key",
+        "patient_identifier_lookup_hmac_key",
+        "notification_destination_encryption_key",
+        "notification_destination_lookup_hmac_key",
+    )
     @classmethod
     def _validate_patient_identifier_key_length(cls, value: str) -> str:
         try:
@@ -149,3 +180,46 @@ def resolve_patient_identifier_keys(settings: Settings) -> tuple[bytes, int, byt
     except Exception as exc:
         raise PatientIdentifierKeyError("Invalid patient identifier key encoding.") from exc
     return encryption_key, settings.patient_identifier_encryption_key_id, hmac_key
+
+
+class NotificationDestinationKeyError(Exception):
+    """MED-007 analogue of `PatientIdentifierKeyError` - raised by
+    `resolve_notification_destination_keys` when the configured
+    notification-destination keys are missing, malformed, or (outside
+    development/test) still the insecure placeholder default. Deliberately
+    NOT a `Settings`-level `model_validator`, for the identical reason
+    documented on `PatientIdentifierKeyError`: `Settings()` is constructed
+    ad-hoc throughout the test suite for unrelated purposes."""
+
+
+def resolve_notification_destination_keys(settings: Settings) -> tuple[bytes, int, bytes]:
+    """Returns `(encryption_key, encryption_key_id, hmac_key)` as raw
+    bytes for the notification-destination domain - a SEPARATE key pair
+    from `resolve_patient_identifier_keys`, never reused across the two
+    unrelated domains. Raises `NotificationDestinationKeyError` if the
+    configuration is unusable."""
+    if settings.environment not in ("development", "test"):
+        if (
+            settings.notification_destination_encryption_key
+            == _INSECURE_DEFAULT_PATIENT_IDENTIFIER_KEY
+        ):
+            raise NotificationDestinationKeyError(
+                "notification_destination_encryption_key must be set to a real secret "
+                f"outside environment='development' (got environment={settings.environment!r})"
+            )
+        if (
+            settings.notification_destination_lookup_hmac_key
+            == _INSECURE_DEFAULT_PATIENT_IDENTIFIER_KEY
+        ):
+            raise NotificationDestinationKeyError(
+                "notification_destination_lookup_hmac_key must be set to a real secret "
+                f"outside environment='development' (got environment={settings.environment!r})"
+            )
+    try:
+        encryption_key = base64.b64decode(settings.notification_destination_encryption_key)
+        hmac_key = base64.b64decode(settings.notification_destination_lookup_hmac_key)
+    except Exception as exc:
+        raise NotificationDestinationKeyError(
+            "Invalid notification destination key encoding."
+        ) from exc
+    return encryption_key, settings.notification_destination_encryption_key_id, hmac_key

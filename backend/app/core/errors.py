@@ -147,6 +147,31 @@ class PatientIdentifierDecryptionFailedError(AppError):
         super().__init__(message, status_code=500, code="identifier_decryption_failed")
 
 
+class NotificationConflictError(ConflictError):
+    """MED-007: a machine-readable 409 for notification-domain conflicts
+    (e.g. `reminder_rule_conflict`, `notification_already_sent`,
+    `stale_version`) - same `__init__(self, message: str, code: str)` shape
+    as `CalendarConflictError`/`PatientConflictError`, kept as its own
+    class rather than a shared parameterized base, matching this
+    codebase's established convention exactly."""
+
+    def __init__(self, message: str, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class NotificationDestinationUnavailableError(AppError):
+    """MED-007: the configured notification-destination encryption/HMAC
+    key is missing or invalid (see
+    app.core.config.resolve_notification_destination_keys) - a 500, since
+    this is an infrastructure/configuration failure, not a caller error."""
+
+    def __init__(
+        self, message: str = "Notification destination encryption is unavailable."
+    ) -> None:
+        super().__init__(message, status_code=500, code="notification_encryption_unavailable")
+
+
 def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def handle_app_error(_: Request, exc: AppError) -> JSONResponse:

@@ -104,6 +104,56 @@ PATIENT_CONTACT_VISIBLE_ROLES: frozenset[MembershipRole] = frozenset(
     {MembershipRole.OWNER, MembershipRole.MANAGER, MembershipRole.OPERATOR}
 )
 
+# --- MED-007: appointment workflow and notifications foundation -----------
+# See tasks/current/task.md "Authorization matrix". CONTENT_EDITOR gets
+# template read/write ONLY - no destination, no history, no send authority,
+# no PII - a narrow, deliberate exception to the "CONTENT_EDITOR has zero
+# PII access" pattern MED-006 established, because template content
+# (subject/body with placeholder variables, never a rendered instance with
+# real PII) is not patient data. AUDITOR sees masked/redacted history only,
+# never a rendered body, mirroring PATIENT_CONTACT_VISIBLE_ROLES excluding
+# AUDITOR for the same reason.
+NOTIFICATION_SETTINGS_READ_ROLES: frozenset[MembershipRole] = frozenset(
+    {MembershipRole.OWNER, MembershipRole.MANAGER, MembershipRole.OPERATOR, MembershipRole.AUDITOR}
+)
+NOTIFICATION_SETTINGS_WRITE_ROLES: frozenset[MembershipRole] = frozenset(
+    {MembershipRole.OWNER, MembershipRole.MANAGER}
+)
+NOTIFICATION_TEMPLATE_READ_ROLES: frozenset[MembershipRole] = READ_ROLES
+NOTIFICATION_TEMPLATE_WRITE_ROLES: frozenset[MembershipRole] = frozenset(
+    {MembershipRole.OWNER, MembershipRole.MANAGER, MembershipRole.CONTENT_EDITOR}
+)
+NOTIFICATION_HISTORY_READ_ROLES: frozenset[MembershipRole] = frozenset(
+    {MembershipRole.OWNER, MembershipRole.MANAGER, MembershipRole.OPERATOR, MembershipRole.AUDITOR}
+)
+NOTIFICATION_SEND_ROLES: frozenset[MembershipRole] = frozenset(
+    {MembershipRole.OWNER, MembershipRole.MANAGER, MembershipRole.OPERATOR}
+)
+# Roles permitted to see the rendered message body / unmasked destination -
+# AUDITOR is deliberately excluded (masked/redacted history only), mirroring
+# CALENDAR_CONTACT_VISIBLE_ROLES/PATIENT_CONTACT_VISIBLE_ROLES exactly.
+NOTIFICATION_BODY_VISIBLE_ROLES: frozenset[MembershipRole] = frozenset(
+    {MembershipRole.OWNER, MembershipRole.MANAGER, MembershipRole.OPERATOR}
+)
+# Preview against a REAL appointment's context requires the same visibility
+# as the rendered body itself (never a bypass of patient-visibility rules
+# via the preview endpoint) - CONTENT_EDITOR may preview only the synthetic
+# context, never a real appointment's.
+NOTIFICATION_TEMPLATE_PREVIEW_REAL_ROLES: frozenset[MembershipRole] = frozenset(
+    {MembershipRole.OWNER, MembershipRole.MANAGER, MembershipRole.OPERATOR}
+)
+# Reminder rules follow the same read/write split as tenant notification
+# settings (an OWNER/MANAGER-only configuration surface, OPERATOR/AUDITOR
+# read-only, CONTENT_EDITOR none).
+REMINDER_RULE_READ_ROLES: frozenset[MembershipRole] = NOTIFICATION_SETTINGS_READ_ROLES
+REMINDER_RULE_WRITE_ROLES: frozenset[MembershipRole] = NOTIFICATION_SETTINGS_WRITE_ROLES
+# Patient communication preferences are edited by the same roles that can
+# already write a patient's contact info (PATIENT_WRITE_ROLES) - never
+# CONTENT_EDITOR/AUDITOR.
+NOTIFICATION_PREFERENCE_WRITE_ROLES: frozenset[MembershipRole] = frozenset(
+    {MembershipRole.OWNER, MembershipRole.MANAGER, MembershipRole.OPERATOR}
+)
+
 
 def require_calendar_read_or_self(
     context: TenantContext | None, requested_provider_user_id: uuid.UUID
