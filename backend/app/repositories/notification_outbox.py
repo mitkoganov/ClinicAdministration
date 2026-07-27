@@ -178,7 +178,7 @@ class NotificationOutboxRepository:
         self, tenant_id: uuid.UUID, aggregate_type: str, aggregate_id: uuid.UUID
     ) -> list[NotificationOutbox]:
         """Narrower than `cancel_pending_for_aggregate`: cancels ONLY
-        pending/processing REMINDER-derived rows
+        pending REMINDER-derived rows
         (`event_type == "appointment.reminder_due"`, never subject/body/
         template text) for this aggregate - used by
         `AppointmentService.reschedule`/`complete`/`no_show`, which must
@@ -187,7 +187,16 @@ class NotificationOutboxRepository:
         untouched (see tasks/current/task.md "Reminder invalidation" /
         "Complete/no-show"). `cancel()`'s own broader aggregate-wide
         invalidation is intentionally left alone - see
-        `cancel_pending_for_aggregate`."""
+        `cancel_pending_for_aggregate`.
+
+        Deliberately excludes `PROCESSING` - a row already claimed by the
+        worker is in-flight and non-cancelable, matching the identical
+        rule `cancel_by_id`/`NotificationMessageRepository
+        .cancel_by_outbox_ids` already enforce: this codebase's `mark_*`
+        methods write unconditionally by id, so cancelling a claimed row
+        here would only be silently overwritten by the worker's own
+        in-flight completion moments later, producing a contradictory,
+        race-dependent history."""
         stmt = (
             update(NotificationOutbox)
             .where(
@@ -195,7 +204,7 @@ class NotificationOutboxRepository:
                 NotificationOutbox.aggregate_type == aggregate_type,
                 NotificationOutbox.aggregate_id == aggregate_id,
                 NotificationOutbox.event_type == REMINDER_EVENT_TYPE,
-                NotificationOutbox.status.in_([OutboxStatus.PENDING, OutboxStatus.PROCESSING]),
+                NotificationOutbox.status == OutboxStatus.PENDING,
             )
             .values(status=OutboxStatus.CANCELLED)
             .returning(NotificationOutbox)

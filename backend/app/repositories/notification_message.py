@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
 from app.models.notification_message import MessageStatus, NotificationMessage
@@ -73,9 +73,18 @@ class NotificationMessageRepository:
     def cancel_by_outbox_ids(self, outbox_ids: list[uuid.UUID]) -> None:
         """Bulk-marks CANCELLED every message whose linked outbox row was
         just cancelled (see AppointmentService._cancel_pending_reminders)
-        - only a still-pending (`QUEUED`/`RETRY_SCHEDULED`/`SENDING`)
-        message transitions; already-terminal history (`SENT`/`FAILED`/
-        `DELIVERED`/`SKIPPED`/already-`CANCELLED`) is never rewritten."""
+        - but ONLY a message that is genuinely still queued
+        (`QUEUED`/`RETRY_SCHEDULED`) transitions. This is a deliberate,
+        explicit ALLOWLIST (never negative filtering like `status !=
+        SENT`): `SENDING` is excluded on purpose - an in-flight send is
+        non-cancelable everywhere else in this codebase too (see
+        `cancel_queued_message`'s identical rule for the per-message
+        path), because the worker's own `mark_*` methods write
+        unconditionally by id and would otherwise silently overwrite this
+        bulk path's `CANCELLED` with `SENT`/`RETRY_SCHEDULED`/`FAILED`,
+        producing a contradictory, race-dependent history. `SENT`/
+        `DELIVERED`/`FAILED`/`CANCELLED`/`SKIPPED` are all already-
+        terminal history and are never rewritten either."""
         if not outbox_ids:
             return
         self._db.execute(
@@ -83,10 +92,10 @@ class NotificationMessageRepository:
             .where(
                 NotificationMessage.outbox_id.in_(outbox_ids),
                 NotificationMessage.status.in_(
-                    [MessageStatus.QUEUED, MessageStatus.RETRY_SCHEDULED, MessageStatus.SENDING]
+                    [MessageStatus.QUEUED, MessageStatus.RETRY_SCHEDULED]
                 ),
             )
-            .values(status=MessageStatus.CANCELLED)
+            .values(status=MessageStatus.CANCELLED, cancelled_at=text("clock_timestamp()"))
         )
         self._db.flush()
 
