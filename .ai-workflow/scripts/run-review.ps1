@@ -657,7 +657,7 @@ function Build-ReviewPacket {
         }
 
         $fullPath = Join-Path $RepoRoot $rel
-        if (-not (Test-Path $fullPath -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
             Add-Omitted -RelPath $relNorm -Reason "listed as untracked but not readable as a file"
             continue
         }
@@ -671,7 +671,7 @@ function Build-ReviewPacket {
 
     foreach ($relNorm in $relevantFiles) {
         $fullPath = Join-Path $RepoRoot $relNorm
-        $content = Get-Content -Raw -Encoding utf8 -Path $fullPath
+        $content = Get-Content -Raw -Encoding utf8 -LiteralPath $fullPath
         $tier = $defaultChangedFileTier
         foreach ($hint in ($securityCriticalHints + $authTestCoverageHints)) {
             if ($relNorm.EndsWith($hint)) { $tier = 1; break }
@@ -720,7 +720,7 @@ function Build-ReviewPacket {
             $renamedFiles.Add(@{ OldPath = $oldRel; NewPath = $newRel; Status = $statusCode })
 
             $fullPath = Join-Path $RepoRoot $fields[2]
-            if (-not (Test-Path $fullPath -PathType Leaf)) {
+            if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
                 Add-Omitted -RelPath $newRel -Reason "listed as $kind but not readable as a file"
                 continue
             }
@@ -729,7 +729,7 @@ function Build-ReviewPacket {
                 continue
             }
 
-            $content = Get-Content -Raw -Encoding utf8 -Path $fullPath
+            $content = Get-Content -Raw -Encoding utf8 -LiteralPath $fullPath
             $tier = $defaultChangedFileTier
             foreach ($hint in ($securityCriticalHints + $authTestCoverageHints)) {
                 if ($newRel.EndsWith($hint)) { $tier = 1; break }
@@ -771,7 +771,7 @@ function Build-ReviewPacket {
         }
 
         $fullPath = Join-Path $RepoRoot $rel
-        if (-not (Test-Path $fullPath -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
             Add-Omitted -RelPath $relNorm -Reason "listed as changed ($statusCode) but not readable as a file - possibly deleted"
             continue
         }
@@ -780,7 +780,7 @@ function Build-ReviewPacket {
             continue
         }
 
-        $content = Get-Content -Raw -Encoding utf8 -Path $fullPath
+        $content = Get-Content -Raw -Encoding utf8 -LiteralPath $fullPath
         $tier = $defaultChangedFileTier
         foreach ($hint in ($securityCriticalHints + $authTestCoverageHints)) {
             if ($relNorm.EndsWith($hint)) { $tier = 1; break }

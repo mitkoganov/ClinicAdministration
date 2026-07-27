@@ -44,6 +44,7 @@ import {
   type CalendarBlock,
   type ClinicRoom,
 } from "../lib/calendar-api";
+import { listPatients } from "../lib/patients-api";
 import { IdentityBanner } from "../settings/identity-banner";
 import { SessionStatus } from "../settings/session-status";
 
@@ -132,6 +133,8 @@ export default function CalendarPage() {
       <SessionStatus />
       <nav style={{ marginBottom: "1rem" }}>
         <Link href="/settings/clinic">Clinic administration</Link>
+        {" | "}
+        <Link href="/patients">Patient registry</Link>
       </nav>
       <IdentityBanner />
 
@@ -588,7 +591,17 @@ function AppointmentCard({
       <div>Provider: {appointment.provider_user_id}</div>
       <div>Room: {roomName}</div>
       <div>Service: {serviceTypeName}</div>
-      <div>Patient: {appointment.patient_display_name}</div>
+      <div>
+        Patient: {appointment.patient_display_name}
+        {appointment.patient_id ? (
+          <>
+            {" "}
+            (<Link href={`/patients/${appointment.patient_id}`}>registry profile</Link>)
+          </>
+        ) : (
+          <span style={{ opacity: 0.7 }}> (unlinked)</span>
+        )}
+      </div>
       {appointment.patient_phone !== undefined && appointment.patient_phone && <div>Phone: {appointment.patient_phone}</div>}
       {appointment.patient_phone === undefined && <div style={{ opacity: 0.7 }}>Contact details hidden for your role.</div>}
       {appointment.notes && <div>Notes: {appointment.notes}</div>}
@@ -779,6 +792,7 @@ function CreateAppointmentForm({
   const [patientName, setPatientName] = useState("");
   const [patientPhone, setPatientPhone] = useState("");
   const [patientEmail, setPatientEmail] = useState("");
+  const [selectedPatient, setSelectedPatient] = useState<PatientPickerResult | null>(null);
   const [notes, setNotes] = useState("");
   const [override, setOverride] = useState(false);
   const [overrideReason, setOverrideReason] = useState("");
@@ -813,8 +827,12 @@ function CreateAppointmentForm({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!providerUserId.trim() || !serviceTypeId || !patientName.trim()) {
-      setError("Provider, service type, and patient name are required.");
+    if (!providerUserId.trim() || !serviceTypeId) {
+      setError("Provider and service type are required.");
+      return;
+    }
+    if (!selectedPatient && !patientName.trim()) {
+      setError("Select a patient or enter a patient name.");
       return;
     }
     let startsAt: string;
@@ -838,11 +856,14 @@ function CreateAppointmentForm({
         provider_user_id: providerUserId.trim(),
         room_id: roomId || null,
         service_type_id: serviceTypeId,
+        patient_id: selectedPatient?.id ?? undefined,
         starts_at: startsAt,
         ends_at: endsAt,
-        patient_display_name: patientName.trim(),
-        patient_phone: patientPhone.trim() || null,
-        patient_email: patientEmail.trim() || null,
+        // Server derives the snapshot from patient_id when set (and
+        // ignores these) - only sent for the legacy manual-entry path.
+        patient_display_name: selectedPatient ? undefined : patientName.trim(),
+        patient_phone: selectedPatient ? undefined : patientPhone.trim() || null,
+        patient_email: selectedPatient ? undefined : patientEmail.trim() || null,
         notes: notes.trim() || null,
         override_availability: override,
         override_reason: override ? overrideReason.trim() : undefined,
@@ -922,11 +943,14 @@ function CreateAppointmentForm({
         </div>
       )}
 
-      <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.5rem" }}>
-        <input value={patientName} onChange={(e) => setPatientName(e.target.value)} placeholder="Patient name (required)" style={{ padding: "0.25rem", minWidth: 220 }} />
-        <input value={patientPhone} onChange={(e) => setPatientPhone(e.target.value)} placeholder="Patient phone" style={{ padding: "0.25rem", minWidth: 160 }} />
-        <input value={patientEmail} onChange={(e) => setPatientEmail(e.target.value)} placeholder="Patient email" style={{ padding: "0.25rem", minWidth: 220 }} />
-      </div>
+      <PatientPicker selected={selectedPatient} onSelect={setSelectedPatient} />
+      {!selectedPatient && (
+        <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.5rem" }}>
+          <input value={patientName} onChange={(e) => setPatientName(e.target.value)} placeholder="Patient name (manual entry)" style={{ padding: "0.25rem", minWidth: 220 }} />
+          <input value={patientPhone} onChange={(e) => setPatientPhone(e.target.value)} placeholder="Patient phone" style={{ padding: "0.25rem", minWidth: 160 }} />
+          <input value={patientEmail} onChange={(e) => setPatientEmail(e.target.value)} placeholder="Patient email" style={{ padding: "0.25rem", minWidth: 220 }} />
+        </div>
+      )}
       <textarea value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Notes" style={{ width: "100%", marginBottom: "0.5rem" }} />
 
       {canOverrideAvailability(viewerRole) && (
@@ -951,5 +975,94 @@ function CreateAppointmentForm({
       </button>
       {error && <p role="alert">{error}</p>}
     </form>
+  );
+}
+
+type PatientPickerResult = {
+  id: string;
+  patient_number: string;
+  display_name: string;
+  phone_display: string | null;
+  email_display: string | null;
+};
+
+const PATIENT_PICKER_MIN_QUERY_LENGTH = 2;
+const PATIENT_PICKER_DEBOUNCE_MS = 300;
+
+// MED-006: searches the Patient Registry (server-side, paginated,
+// debounced) so an appointment can link to a Patient rather than
+// re-typing contact details every time (see tasks/current/task.md
+// "Patient picker"). Never loads the full registry into the browser -
+// only the current query's bounded result page. Archived patients are
+// excluded by listPatients' own default filter.
+function PatientPicker({
+  selected,
+  onSelect,
+}: {
+  selected: PatientPickerResult | null;
+  onSelect: (patient: PatientPickerResult | null) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<PatientPickerResult[]>([]);
+  const [searching, setSearching] = useState(false);
+
+  useEffect(() => {
+    const handle = setTimeout(() => {
+      if (selected || query.trim().length < PATIENT_PICKER_MIN_QUERY_LENGTH) {
+        setResults([]);
+        return;
+      }
+      setSearching(true);
+      listPatients({ query: query.trim(), limit: 10 })
+        .then((page) =>
+          setResults(
+            page.items.map((p) => ({
+              id: p.id,
+              patient_number: p.patient_number,
+              display_name: p.preferred_name || `${p.first_name} ${p.last_name}`,
+              phone_display: p.primary_phone ?? null,
+              email_display: p.email ?? null,
+            })),
+          ),
+        )
+        .catch(() => setResults([]))
+        .finally(() => setSearching(false));
+    }, PATIENT_PICKER_DEBOUNCE_MS);
+    return () => clearTimeout(handle);
+  }, [query, selected]);
+
+  if (selected) {
+    return (
+      <div style={{ marginBottom: "0.5rem" }}>
+        Patient: <strong>{selected.display_name}</strong> ({selected.patient_number})
+        <button type="button" onClick={() => onSelect(null)} style={{ marginLeft: "0.5rem" }}>
+          Change
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ marginBottom: "0.5rem" }}>
+      <input
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        placeholder="Search patient registry (name, phone, patient number)…"
+        style={{ padding: "0.25rem", minWidth: 320 }}
+      />
+      {searching && <span style={{ marginLeft: "0.5rem" }}>Searching…</span>}
+      {results.length > 0 && (
+        <ul style={{ listStyle: "none", padding: 0, margin: "0.25rem 0" }}>
+          {results.map((r) => (
+            <li key={r.id}>
+              <button type="button" onClick={() => onSelect(r)} style={{ textAlign: "left" }}>
+                {r.display_name} ({r.patient_number})
+                {r.phone_display ? ` · ${r.phone_display}` : ""}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }

@@ -202,10 +202,45 @@ lifecycle (`/api/v1/rooms`, `/api/v1/appointment-service-types`,
    "provider" role/record), then `/calendar` → "New appointment" → "Find
    available slots".
 5. This foundation stage sends no appointment confirmation/reminder
-   emails, has no dedicated practitioner-profile module, and stores no
-   patient record beyond the per-appointment contact snapshot — see
-   ARCHITECTURE.md's "Known limitations" for the full list. Do not claim
-   otherwise in operator-facing material.
+   emails and has no dedicated practitioner-profile module — see
+   ARCHITECTURE.md's "Known limitations" for the full list. A patient
+   registry now exists (MED-006, see below); do not claim more than what
+   it actually implements in operator-facing material.
+
+## Patient registry (local testing)
+
+The backend now has a tenant-scoped patient registry
+(`/api/v1/patients`) with encrypted national identifiers and duplicate
+detection — see [ARCHITECTURE.md](ARCHITECTURE.md) → "Patient registry"
+and [SECURITY.md](SECURITY.md) → "Patient registry threat model".
+
+1. Run migrations (adds `patients`, `patient_identifiers`,
+   `patient_number_counters`, and a nullable `appointments.patient_id`):
+   ```powershell
+   cd backend
+   .venv\Scripts\python -m alembic upgrade head
+   ```
+2. National-identifier encryption requires two secrets —
+   `PATIENT_IDENTIFIER_ENCRYPTION_KEY` and
+   `PATIENT_IDENTIFIER_LOOKUP_HMAC_KEY` (both base64-encoded 32-byte
+   values; see `.env.example`). The placeholder values there are an
+   obviously-insecure all-zero key, accepted **only** when
+   `ENVIRONMENT=development` or `ENVIRONMENT=test`; any other environment
+   must generate real values (e.g. `openssl rand -base64 32` for each,
+   twice — do not reuse the same value for both) or every identifier
+   operation fails closed with `encryption_unavailable`.
+3. Start the backend and frontend, sign in (or use the development
+   identity headers), then open `/patients` for the registry list/search
+   screen or `/patients/{id}` for a patient's profile. The appointment
+   create form on `/calendar` now includes a patient-registry search
+   picker; the legacy manual contact-entry fields remain available as a
+   fallback and are shown automatically when no patient is selected.
+4. This foundation stage has **no full plaintext-identifier-reveal
+   endpoint** (every identifier response is masked, e.g. `******1234`)
+   and **no destructive patient-record merge** — see ARCHITECTURE.md's
+   "Patient registry" → "Known limitations" for the full list. This is
+   an administrative identity/contact registry, not an electronic
+   medical record — no clinical data of any kind is modeled here.
 
 ## Running tests
 

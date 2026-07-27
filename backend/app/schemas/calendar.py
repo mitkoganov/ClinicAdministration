@@ -266,6 +266,7 @@ class AppointmentRead(BaseModel):
     provider_user_id: uuid.UUID
     room_id: uuid.UUID | None
     service_type_id: uuid.UUID
+    patient_id: uuid.UUID | None
     starts_at: datetime
     ends_at: datetime
     status: AppointmentStatus
@@ -297,6 +298,7 @@ class AppointmentSummaryRead(BaseModel):
     provider_user_id: uuid.UUID
     room_id: uuid.UUID | None
     service_type_id: uuid.UUID
+    patient_id: uuid.UUID | None
     starts_at: datetime
     ends_at: datetime
     status: AppointmentStatus
@@ -316,19 +318,35 @@ class AppointmentList(BaseModel):
 
 
 class AppointmentCreate(BaseModel):
+    """`patient_id` is optional (MED-006) - see
+    tasks/current/task.md "Appointment create compatibility". When set,
+    the patient contact snapshot is derived server-side from the linked
+    `Patient` and `patient_display_name` becomes optional (any value the
+    client supplies alongside `patient_id` is ignored in favor of the
+    server-derived snapshot). When omitted, the pre-existing MED-005
+    manual-snapshot contract is unchanged exactly -
+    `patient_display_name` is then required."""
+
     model_config = ConfigDict(extra="forbid")
 
     provider_user_id: uuid.UUID
     room_id: uuid.UUID | None = None
     service_type_id: uuid.UUID
+    patient_id: uuid.UUID | None = None
     starts_at: datetime
     ends_at: datetime
-    patient_display_name: str = Field(min_length=1, max_length=200)
+    patient_display_name: str | None = Field(default=None, min_length=1, max_length=200)
     patient_phone: str | None = None
     patient_email: str | None = None
     notes: str | None = Field(default=None, max_length=2000)
     override_availability: bool = False
     override_reason: str | None = Field(default=None, max_length=300)
+
+    @model_validator(mode="after")
+    def _require_display_name_without_patient_id(self) -> "AppointmentCreate":
+        if self.patient_id is None and not self.patient_display_name:
+            raise ValueError("patient_display_name is required when patient_id is not set.")
+        return self
 
 
 class AppointmentMetadataUpdate(BaseModel):

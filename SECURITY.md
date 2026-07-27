@@ -325,6 +325,109 @@ begins.
   "Tenant-boundary threat model" above) — cross-tenant appointment/room/
   schedule/block access returns the same 404 as a nonexistent id.
 
+## Patient registry threat model (MED-006)
+
+* **Threat: national-identifier exposure at rest (database compromise).**
+  `patient_identifiers` stores only an authenticated AES-256-GCM ciphertext
+  envelope and a keyed HMAC lookup digest — no plaintext column exists on
+  this table at all, confirmed by a dedicated integration test that queries
+  the raw column directly (`test_plaintext_not_persisted_in_database`).
+  Tamper/corruption is detected, never silently accepted, because GCM is an
+  AEAD primitive (see `app.core.identifier_encryption`).
+* **Threat: identifier exposure via search, duplicate-check, or the
+  appointment patient-picker.** No response schema anywhere (`
+  PatientDetailRead`, `PatientRestrictedRead`, `PatientIdentifierMaskedRead`,
+  `DuplicateCandidateRead`) carries `ciphertext`/`lookup_hash` as an
+  attribute at all — not merely excluded at serialization time, so an
+  accidental future `.model_dump()` of the ORM object cannot leak them
+  either. Every identifier ever returned to a client is the pre-computed
+  masked suffix only; there is no full-plaintext-reveal endpoint in this
+  foundation slice.
+* **Threat: cross-tenant identifier collision used to link two different
+  people's records.** Not applicable by design: the keyed HMAC input
+  includes the tenant id, so the same real-world identifier produces a
+  different digest per tenant — uniqueness is enforced per tenant only
+  (a partial unique index scoped to `tenant_id` + `lookup_hash`), and
+  cross-tenant duplicate matching is explicitly out of scope (confirmed by
+  `test_same_identifier_different_tenant_allowed` and
+  `test_duplicate_check_no_cross_tenant_candidates`).
+* **Threat: encryption/HMAC key compromise blast radius.** Two separate
+  secrets (encryption vs. lookup) so compromising one does not compromise
+  the other. The envelope's key-id byte means a future rotation to a new
+  key never requires re-encrypting the format itself, only re-deriving
+  affected rows under the new key (a follow-up background job, not built
+  in this slice — see `ARCHITECTURE.md` "Known limitations").
+  `resolve_patient_identifier_keys` fails closed if the still-default,
+  obviously-insecure placeholder key is in use outside
+  `environment=development`/`test`.
+* **Threat: contact/identifier PII exposure to a role that shouldn't see
+  it.** `CONTENT_EDITOR` has zero patient-registry access (403 on every
+  route); `AUDITOR` reads the registry but every response omits
+  phone/email/address entirely (never null-filled) via
+  `PatientRestrictedRead`, and only ever sees a masked identifier suffix —
+  confirmed by `test_auditor_sees_restricted_no_contact_fields`.
+* **Threat: duplicate-check/duplicate-candidate responses leaking PII
+  beyond what's needed to make a judgment call.** A duplicate candidate
+  never includes a raw or masked national identifier at all (even the
+  masked form is excluded from that specific response shape), and DOB/
+  contact fields are included only for a caller with contact visibility.
+* **Threat: an unauthorized caller bypassing a duplicate warning.**
+  `duplicate_override` requires `PATIENT_DUPLICATE_OVERRIDE_ROLES`
+  (owner/manager); an unauthorized attempt is a `403`, never silently
+  downgraded to "proceed without the override" — confirmed by
+  `test_duplicate_override_by_operator_rejected`.
+* **Threat: editing an existing patient's contact/identity fields around
+  the create-path duplicate check.** `PatientService.update` re-runs the
+  same duplicate evaluation (same threshold, same override policy) on the
+  final effective post-patch state whenever a duplicate-relevant field
+  changes, always excluding the patient being edited from its own
+  candidate set — a caller cannot create a clean record and then edit it
+  into a collision that create would have blocked (repair-round fix,
+  confirmed by `test_update_phone_to_match_another_patient_is_blocked`
+  and related tests in `test_patient_lifecycle_and_duplicates.py`).
+* **Threat: an impossible future date of birth distorting records and
+  duplicate matching.** Both create and update reject `date_of_birth`
+  later than the tenant's own local calendar date with `invalid_date_of_
+  birth`, before any duplicate evaluation or persistence.
+* **Threat: no-op archive/reactivate producing misleading audit history.**
+  Archiving an already-archived patient (or reactivating an already-active
+  one) is rejected with `409 invalid_status_transition` — no mutation, no
+  `version` increment, no success audit event.
+* **Threat: a client spoofing an appointment's linked-patient contact
+  snapshot.** `AppointmentService.create` derives the snapshot server-side
+  from the `Patient` record whenever `patient_id` is supplied — any
+  client-sent `patient_display_name`/`patient_phone`/`patient_email`
+  alongside `patient_id` is ignored, confirmed by
+  `test_client_supplied_conflicting_snapshot_is_ignored`.
+* **Threat: an appointment linked to a patient later archived, or from
+  another tenant.** Cross-tenant `patient_id` is a `404` (never a `403`,
+  the same IDOR-prevention rule every other cross-tenant lookup in this
+  codebase follows); an archived patient cannot be linked to a *new*
+  appointment (`409 patient_archived`).
+* **Threat: archive-vs-link race leaving an inconsistent outcome.** Linking
+  a patient to a new appointment takes a `SELECT ... FOR UPDATE` row lock
+  on the `Patient` (mirroring `MembershipRepository
+  .lock_active_owner_ids`'s existing precedent for a different race); a
+  concurrent archive's `UPDATE` genuinely blocks on that lock until the
+  linking transaction finishes, proven by a real two-connection
+  concurrency test
+  (`test_archive_serializes_against_concurrent_patient_link_read`), not a
+  sequential simulation.
+* **Threat: lost updates on concurrent patient edits.** `Patient.version`
+  (the same optimistic-locking column/pattern already proven by
+  `Appointment.version`) is required on every mutating request; a stale
+  value is a `409 stale_version`, proven under real concurrent connections
+  by `test_concurrent_update_same_expected_version_exactly_one_wins`.
+* **Threat: search used as an enumeration/scraping vector.** The free-text
+  `query` parameter has both a minimum (2) and maximum (200) length,
+  `limit`/`offset` are bounded (`le=200`), and exact-identifier search is
+  restricted to `OWNER`/`MANAGER` only — no route accepts a raw national
+  identifier as a `GET` query-string value.
+* **Known, accepted limitation:** no explicit rate limiting is layered on
+  top of `GET /api/v1/patients` beyond the bounds above in this
+  foundation slice — see `ARCHITECTURE.md` → "Patient registry" → "Known
+  limitations".
+
 ## Logging
 
 * Logging is structured (not free-text patient data).
@@ -367,6 +470,11 @@ begins.
 * Right to erasure and data portability are architectural concerns for the
   `tenants`/`practitioners`/`conversations` modules once implemented, not an
   afterthought.
+* The patient registry (MED-006) applies privacy-by-design controls
+  (encryption at rest for national identifiers, field-level PII
+  authorization, data minimization on the minimal-record rule) — this is a
+  set of engineering controls, not a legal compliance certification; no
+  formal GDPR audit or certification has been performed.
 
 ## Backups & incident response (planned)
 

@@ -83,6 +83,7 @@ def create_appointment(
         provider_user_id=payload.provider_user_id,
         room_id=payload.room_id,
         service_type_id=payload.service_type_id,
+        patient_id=payload.patient_id,
         starts_at=payload.starts_at,
         ends_at=payload.ends_at,
         patient_display_name=payload.patient_display_name,

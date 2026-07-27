@@ -58,6 +58,28 @@ class AppointmentRepository:
         items = list(self._db.execute(stmt).scalars().all())
         return items, total
 
+    def list_by_patient(
+        self,
+        tenant_id: uuid.UUID,
+        patient_id: uuid.UUID,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[Appointment], int]:
+        conditions = [Appointment.tenant_id == tenant_id, Appointment.patient_id == patient_id]
+        total = self._db.execute(
+            select(func.count()).select_from(Appointment).where(*conditions)
+        ).scalar_one()
+        stmt = (
+            select(Appointment)
+            .where(*conditions)
+            .order_by(Appointment.starts_at.desc(), Appointment.id.asc())
+            .limit(limit)
+            .offset(offset)
+        )
+        items = list(self._db.execute(stmt).scalars().all())
+        return items, total
+
     def list_blocking_in_range(
         self,
         tenant_id: uuid.UUID,
@@ -104,12 +126,14 @@ class AppointmentRepository:
         patient_email: str | None,
         notes: str | None,
         created_by_user_id: uuid.UUID,
+        patient_id: uuid.UUID | None = None,
     ) -> Appointment:
         appointment = Appointment(
             tenant_id=tenant_id,
             provider_user_id=provider_user_id,
             room_id=room_id,
             service_type_id=service_type_id,
+            patient_id=patient_id,
             starts_at=starts_at,
             ends_at=ends_at,
             patient_display_name=patient_display_name,

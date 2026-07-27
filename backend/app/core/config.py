@@ -1,9 +1,18 @@
+import base64
 from functools import lru_cache
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _SUPPORTED_DB_SCHEMES = ("postgresql+psycopg://", "postgresql+psycopg2://")
+
+# MED-006: an obviously-fake, non-secret 32-zero-byte key used ONLY as the
+# out-of-the-box default so `development`/`test` environments keep working
+# without requiring every developer to generate a real key first (mirrors
+# `development_identity_enabled`'s own fail-closed-in-production shape - see
+# `_validate_patient_identifier_keys` below). This value must NEVER be used
+# outside `development`/`test` - the validator below enforces that.
+_INSECURE_DEFAULT_PATIENT_IDENTIFIER_KEY = base64.b64encode(b"\x00" * 32).decode("ascii")
 
 
 class Settings(BaseSettings):
@@ -43,6 +52,20 @@ class Settings(BaseSettings):
     login_rate_limit_max_attempts: int = Field(default=5)
     login_rate_limit_window_seconds: int = Field(default=15 * 60)
 
+    # --- MED-006: patient registry national-identifier encryption -------
+    # Two SEPARATE secrets (key separation): one for AES-256-GCM
+    # ciphertext, one for the deterministic HMAC lookup digest - a
+    # compromise of one must not compromise the other. Both are
+    # base64-encoded 32-byte values (see app.core.identifier_encryption /
+    # app.core.identifier_hmac). `patient_identifier_encryption_key_id` is
+    # the current key's id, embedded in every new ciphertext envelope so a
+    # future rotation to a new id needs no envelope-format migration.
+    patient_identifier_encryption_key: str = Field(default=_INSECURE_DEFAULT_PATIENT_IDENTIFIER_KEY)
+    patient_identifier_encryption_key_id: int = Field(default=1, ge=0, le=255)
+    patient_identifier_lookup_hmac_key: str = Field(
+        default=_INSECURE_DEFAULT_PATIENT_IDENTIFIER_KEY
+    )
+
     @model_validator(mode="after")
     def _validate_cookie_security(self) -> "Settings":
         if not self.session_cookie_secure and self.environment != "development":
@@ -72,7 +95,57 @@ class Settings(BaseSettings):
             )
         return self
 
+    @field_validator("patient_identifier_encryption_key", "patient_identifier_lookup_hmac_key")
+    @classmethod
+    def _validate_patient_identifier_key_length(cls, value: str) -> str:
+        try:
+            decoded = base64.b64decode(value, validate=True)
+        except Exception as exc:
+            raise ValueError("must be a base64-encoded value") from exc
+        if len(decoded) != 32:
+            raise ValueError("must decode to exactly 32 bytes")
+        return value
+
 
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+class PatientIdentifierKeyError(Exception):
+    """Raised by `resolve_patient_identifier_keys` when the configured
+    national-identifier keys are missing, malformed, or (outside
+    development/test) still the insecure placeholder default. Deliberately
+    NOT a `pydantic.ValidationError` on `Settings` itself: `Settings()` is
+    constructed ad-hoc throughout this codebase's test suite for many
+    unrelated purposes (see e.g. test_auth_dev_identity_api.py's
+    `environment="production"` fixture) - validating this narrow,
+    feature-specific concern at general `Settings()` construction time
+    would fail every one of those unrelated call sites. This check instead
+    runs lazily, only when patient-identifier encryption/HMAC code is
+    actually about to be used (see app.services.patient_identifier_service),
+    which is the only place "fail closed" actually needs to apply."""
+
+
+def resolve_patient_identifier_keys(settings: Settings) -> tuple[bytes, int, bytes]:
+    """Returns `(encryption_key, encryption_key_id, hmac_key)` as raw
+    bytes, or raises `PatientIdentifierKeyError` if the configuration is
+    unusable - decoding failure, or (outside development/test) the
+    still-default insecure placeholder key."""
+    if settings.environment not in ("development", "test"):
+        if settings.patient_identifier_encryption_key == _INSECURE_DEFAULT_PATIENT_IDENTIFIER_KEY:
+            raise PatientIdentifierKeyError(
+                "patient_identifier_encryption_key must be set to a real secret "
+                f"outside environment='development' (got environment={settings.environment!r})"
+            )
+        if settings.patient_identifier_lookup_hmac_key == _INSECURE_DEFAULT_PATIENT_IDENTIFIER_KEY:
+            raise PatientIdentifierKeyError(
+                "patient_identifier_lookup_hmac_key must be set to a real secret "
+                f"outside environment='development' (got environment={settings.environment!r})"
+            )
+    try:
+        encryption_key = base64.b64decode(settings.patient_identifier_encryption_key)
+        hmac_key = base64.b64decode(settings.patient_identifier_lookup_hmac_key)
+    except Exception as exc:
+        raise PatientIdentifierKeyError("Invalid patient identifier key encoding.") from exc
+    return encryption_key, settings.patient_identifier_encryption_key_id, hmac_key
