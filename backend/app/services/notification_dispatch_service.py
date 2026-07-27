@@ -1,0 +1,223 @@
+"""The worker's core loop body: claim -> re-check eligibility -> render
+(already rendered at enqueue time; this stage never re-renders) ->
+decrypt -> send via transport -> record attempt -> update message/outbox
+state -> schedule retry or terminal. See tasks/current/task.md "Worker
+foundation" / "Due-time races" / "Retry policy" / "Crash safety"."""
+
+import logging
+import uuid
+from datetime import UTC, datetime
+
+from sqlalchemy.orm import Session
+
+from app.core.audit import AuditEvent, AuditOutcome, emit_audit_event
+from app.core.config import Settings, resolve_notification_destination_keys
+from app.core.errors import NotificationDestinationUnavailableError
+from app.core.identifier_encryption import IdentifierDecryptionError, decrypt_identifier
+from app.models.appointment import Appointment, AppointmentStatus
+from app.models.notification_delivery_attempt import DeliveryOutcome, NotificationDeliveryAttempt
+from app.models.notification_message import MessageStatus, NotificationMessage
+from app.models.notification_outbox import NotificationOutbox
+from app.repositories.appointment import AppointmentRepository
+from app.repositories.notification_delivery_attempt import NotificationDeliveryAttemptRepository
+from app.repositories.notification_message import NotificationMessageRepository
+from app.repositories.notification_outbox import NotificationOutboxRepository
+from app.services.notification_retry import compute_next_available_at, is_retry_exhausted
+from app.services.notification_transport import NotificationTransport
+
+logger = logging.getLogger("notifications")
+
+# Reminders become moot once the appointment is no longer in one of
+# these statuses - see "Due-time races".
+_REMINDER_ELIGIBLE_STATUSES = frozenset({AppointmentStatus.SCHEDULED, AppointmentStatus.CONFIRMED})
+
+
+def _aad(tenant_id: uuid.UUID, channel: object) -> bytes:
+    channel_value = getattr(channel, "value", channel)
+    return f"notification-destination|{tenant_id}|{channel_value}".encode()
+
+
+class NotificationDispatchService:
+    def __init__(self, db: Session, settings: Settings, transport: NotificationTransport) -> None:
+        self._db = db
+        self._settings = settings
+        self._transport = transport
+        self._outbox = NotificationOutboxRepository(db)
+        self._messages = NotificationMessageRepository(db)
+        self._attempts = NotificationDeliveryAttemptRepository(db)
+        self._appointments = AppointmentRepository(db)
+
+    def _keys(self) -> tuple[bytes, int, bytes]:
+        try:
+            return resolve_notification_destination_keys(self._settings)
+        except Exception as exc:
+            raise NotificationDestinationUnavailableError() from exc
+
+    def _is_still_eligible(self, outbox: NotificationOutbox) -> bool:
+        """Re-checks the appointment's CURRENT status immediately before
+        any transport call - if the appointment has since been
+        cancelled, or (for a reminder) is no longer in an eligible
+        status, this returns False and the caller marks the message
+        SKIPPED without ever calling the transport."""
+        if outbox.aggregate_type != "appointment":
+            return True
+        appointment: Appointment | None = self._appointments.get_by_id(
+            outbox.tenant_id, outbox.aggregate_id
+        )
+        if appointment is None:
+            return False
+        if appointment.status == AppointmentStatus.CANCELLED:
+            return False
+        if outbox.event_type == "appointment.reminder_due":
+            return appointment.status in _REMINDER_ELIGIBLE_STATUSES
+        return True
+
+    def process_claimed_row(self, outbox: NotificationOutbox) -> None:
+        """Processes exactly one already-`PROCESSING` outbox row (claimed
+        by the caller via `NotificationOutboxRepository.claim_batch`).
+        Commits its own outcome - the caller does not need to (and must
+        not) wrap this in a further transaction, since each row's
+        outcome is independent and should not roll back a sibling row's
+        already-persisted result."""
+        message = self._messages.get_by_outbox_id(outbox.tenant_id, outbox.id)
+        if message is None:
+            # Should be unreachable (message is created atomically with
+            # the outbox row) - defensive terminal handling only.
+            self._outbox.mark_failed(outbox.id, error_code="message_missing")
+            self._db.commit()
+            return
+
+        if not self._is_still_eligible(outbox):
+            self._messages.update_status(message.id, status=MessageStatus.SKIPPED)
+            self._outbox.mark_processed(outbox.id)
+            self._db.commit()
+            self._audit_safe("notification.cancelled", outbox, message, AuditOutcome.SUCCESS)
+            return
+
+        self._outbox.increment_attempt_count(outbox.id)
+        attempt_number = outbox.attempt_count + 1
+
+        encryption_key, _key_id, _hmac_key = self._keys()
+
+        def _resolver(_key_id_arg: int) -> bytes:
+            return encryption_key
+
+        try:
+            destination_plaintext = decrypt_identifier(
+                message.destination_ciphertext,
+                key_resolver=_resolver,
+                aad=_aad(message.tenant_id, message.channel),
+            )
+        except IdentifierDecryptionError:
+            self._record_terminal_failure(
+                outbox, message, attempt_number, error_code="destination_decryption_failed"
+            )
+            return
+
+        self._messages.update_status(message.id, status=MessageStatus.SENDING)
+        started_at = datetime.now(UTC)
+        result = self._transport.send(message, destination_plaintext=destination_plaintext)
+        completed_at = datetime.now(UTC)
+
+        transport_name = result.sanitized_metadata.get("transport")
+        self._attempts.create(
+            NotificationDeliveryAttempt(
+                tenant_id=message.tenant_id,
+                message_id=message.id,
+                attempt_number=attempt_number,
+                transport=transport_name if isinstance(transport_name, str) else "unknown",
+                provider_message_id=result.provider_message_id,
+                started_at=started_at,
+                completed_at=completed_at,
+                outcome=(
+                    DeliveryOutcome.SUCCESS
+                    if result.success
+                    else (
+                        DeliveryOutcome.RETRYABLE_FAILURE
+                        if result.retryable
+                        else DeliveryOutcome.PERMANENT_FAILURE
+                    )
+                ),
+                retryable=result.retryable,
+                error_code=result.error_code,
+                sanitized_error=(
+                    None if result.success else f"transport reported {result.error_code}"
+                ),
+                response_metadata=result.sanitized_metadata or None,
+            )
+        )
+
+        if result.success:
+            self._messages.update_status(
+                message.id, status=MessageStatus.SENT, sent_at=completed_at
+            )
+            self._outbox.mark_processed(outbox.id)
+            self._db.commit()
+            self._audit_safe("notification.sent", outbox, message, AuditOutcome.SUCCESS)
+            return
+
+        if not result.retryable:
+            self._record_terminal_failure(
+                outbox, message, attempt_number, error_code=result.error_code
+            )
+            return
+
+        if is_retry_exhausted(attempt_number, outbox.max_attempts):
+            self._record_terminal_failure(
+                outbox, message, attempt_number, error_code=result.error_code
+            )
+            return
+
+        next_available_at = compute_next_available_at(
+            self._settings_backoff_base_seconds(), attempt_number
+        )
+        self._outbox.mark_retry(
+            outbox.id, available_at=next_available_at, error_code=result.error_code
+        )
+        self._messages.update_status(message.id, status=MessageStatus.RETRY_SCHEDULED)
+        self._db.commit()
+        self._audit_safe("notification.retry_scheduled", outbox, message, AuditOutcome.SUCCESS)
+
+    def _settings_backoff_base_seconds(self) -> int:
+        # A fixed, conservative default when the tenant row cannot be
+        # resolved from here without an extra query - the per-tenant
+        # value copied onto the outbox row at enqueue time already
+        # governs `max_attempts`; the base backoff seconds is a coarser
+        # foundation-level constant shared by the worker for simplicity.
+        return 60
+
+    def _record_terminal_failure(
+        self,
+        outbox: NotificationOutbox,
+        message: NotificationMessage,
+        attempt_number: int,
+        *,
+        error_code: str | None,
+    ) -> None:
+        self._messages.update_status(
+            message.id, status=MessageStatus.FAILED, failed_at=datetime.now(UTC)
+        )
+        self._outbox.mark_failed(outbox.id, error_code=error_code)
+        self._db.commit()
+        self._audit_safe("notification.delivery_failed", outbox, message, AuditOutcome.SUCCESS)
+
+    def _audit_safe(
+        self,
+        event_type: str,
+        outbox: NotificationOutbox,
+        message: NotificationMessage,
+        outcome: AuditOutcome,
+    ) -> None:
+        """Safe metadata only - never destination plaintext, rendered
+        body, patient name, phone, email, or provider response body (see
+        "Audit requirements")."""
+        emit_audit_event(
+            AuditEvent(
+                event_type=event_type,
+                actor_user_id=None,
+                target_resource_type="notification",
+                outcome=outcome,
+                tenant_id=outbox.tenant_id,
+                target_resource_id=message.id,
+            )
+        )

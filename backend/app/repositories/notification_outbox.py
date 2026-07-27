@@ -17,7 +17,7 @@ from app.models.notification_outbox import STALE_LEASE_MINUTES, NotificationOutb
 _CLAIM_SELECT_SQL = text(
     """
     SELECT id FROM notification_outbox
-    WHERE status = 'pending' AND available_at <= now()
+    WHERE status = 'pending' AND available_at <= clock_timestamp()
     ORDER BY available_at ASC
     LIMIT :batch_size
     FOR UPDATE SKIP LOCKED
@@ -90,10 +90,16 @@ class NotificationOutboxRepository:
 
     def claim_batch(self, *, batch_size: int, worker_id: str) -> list[NotificationOutbox]:
         """`SELECT ... FOR UPDATE SKIP LOCKED` followed by an atomic
-        `UPDATE ... SET status='processing', locked_at=now(),
+        `UPDATE ... SET status='processing', locked_at=clock_timestamp(),
         locked_by=:worker_id WHERE id IN (:claimed_ids)` in the SAME
         transaction - the caller (NotificationWorkerService) commits (or
-        rolls back) that transaction as a whole."""
+        rolls back) that transaction as a whole. Uses `clock_timestamp()`
+        rather than `now()`/`transaction_timestamp()` deliberately: the
+        latter is frozen at the enclosing transaction's start, which is
+        wrong for a long-lived worker transaction (and, incidentally,
+        also wrong under this test suite's SAVEPOINT-per-test isolation,
+        where `now()` would never advance past the test's outer
+        transaction start)."""
         claimed_ids = [
             row[0] for row in self._db.execute(_CLAIM_SELECT_SQL, {"batch_size": batch_size}).all()
         ]
@@ -104,7 +110,7 @@ class NotificationOutboxRepository:
             .where(NotificationOutbox.id.in_(claimed_ids))
             .values(
                 status=OutboxStatus.PROCESSING,
-                locked_at=text("now()"),
+                locked_at=text("clock_timestamp()"),
                 locked_by=worker_id,
             )
             .returning(NotificationOutbox)
@@ -129,7 +135,7 @@ class NotificationOutboxRepository:
                 NotificationOutbox.status == OutboxStatus.PROCESSING,
                 NotificationOutbox.locked_at.is_not(None),
                 NotificationOutbox.locked_at
-                < text(f"now() - interval '{stale_lease_minutes} minutes'"),
+                < text(f"clock_timestamp() - interval '{stale_lease_minutes} minutes'"),
             )
             .values(status=OutboxStatus.PENDING, locked_at=None, locked_by=None)
             .returning(NotificationOutbox)
@@ -166,7 +172,7 @@ class NotificationOutboxRepository:
         self._db.execute(
             update(NotificationOutbox)
             .where(NotificationOutbox.id == outbox_id)
-            .values(status=OutboxStatus.PROCESSED, processed_at=text("now()"))
+            .values(status=OutboxStatus.PROCESSED, processed_at=text("clock_timestamp()"))
         )
         self._db.flush()
 
