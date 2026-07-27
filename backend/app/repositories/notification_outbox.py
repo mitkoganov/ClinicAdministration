@@ -1,0 +1,169 @@
+import uuid
+from datetime import datetime
+
+from sqlalchemy import select, text, update
+from sqlalchemy.orm import Session
+
+from app.models.notification_outbox import STALE_LEASE_MINUTES, NotificationOutbox, OutboxStatus
+
+# The first use of `FOR UPDATE SKIP LOCKED` in this codebase (extending,
+# not contradicting, the existing plain-`FOR UPDATE` precedent in
+# PatientRepository.get_by_id_for_update /
+# MembershipRepository.lock_active_owner_ids) - see tasks/current/task.md
+# "Claiming and lease recovery". Two workers can never claim the same row:
+# a row already locked by another transaction is simply invisible to the
+# second worker's claim query, rather than blocking on it.
+_CLAIM_SELECT_SQL = text(
+    """
+    SELECT id FROM notification_outbox
+    WHERE status = 'pending' AND available_at <= now()
+    ORDER BY available_at ASC
+    LIMIT :batch_size
+    FOR UPDATE SKIP LOCKED
+    """
+)
+
+
+class NotificationOutboxRepository:
+    """Tenant-scoped, single-query lookups for ordinary reads; the claim
+    and stale-lease-recovery queries below are the two exceptions that
+    deliberately operate globally (across tenants) - the worker is a
+    single global polling loop, per tasks/current/task.md "Worker
+    foundation"."""
+
+    def __init__(self, db: Session) -> None:
+        self._db = db
+
+    def get_by_id(self, tenant_id: uuid.UUID, outbox_id: uuid.UUID) -> NotificationOutbox | None:
+        stmt = select(NotificationOutbox).where(
+            NotificationOutbox.tenant_id == tenant_id, NotificationOutbox.id == outbox_id
+        )
+        return self._db.execute(stmt).scalar_one_or_none()
+
+    def get_by_idempotency_key(
+        self, tenant_id: uuid.UUID, idempotency_key: str
+    ) -> NotificationOutbox | None:
+        stmt = select(NotificationOutbox).where(
+            NotificationOutbox.tenant_id == tenant_id,
+            NotificationOutbox.idempotency_key == idempotency_key,
+        )
+        return self._db.execute(stmt).scalar_one_or_none()
+
+    def create(self, outbox: NotificationOutbox) -> NotificationOutbox:
+        self._db.add(outbox)
+        self._db.flush()
+        return outbox
+
+    def claim_batch(self, *, batch_size: int, worker_id: str) -> list[NotificationOutbox]:
+        """`SELECT ... FOR UPDATE SKIP LOCKED` followed by an atomic
+        `UPDATE ... SET status='processing', locked_at=now(),
+        locked_by=:worker_id WHERE id IN (:claimed_ids)` in the SAME
+        transaction - the caller (NotificationWorkerService) commits (or
+        rolls back) that transaction as a whole."""
+        claimed_ids = [
+            row[0] for row in self._db.execute(_CLAIM_SELECT_SQL, {"batch_size": batch_size}).all()
+        ]
+        if not claimed_ids:
+            return []
+        stmt = (
+            update(NotificationOutbox)
+            .where(NotificationOutbox.id.in_(claimed_ids))
+            .values(
+                status=OutboxStatus.PROCESSING,
+                locked_at=text("now()"),
+                locked_by=worker_id,
+            )
+            .returning(NotificationOutbox)
+        )
+        result = self._db.execute(stmt)
+        claimed = list(result.scalars().all())
+        self._db.flush()
+        return claimed
+
+    def recover_stale_leases(
+        self, *, stale_lease_minutes: int = STALE_LEASE_MINUTES
+    ) -> list[NotificationOutbox]:
+        """Resets `status`/`locked_at`/`locked_by` for any row whose
+        `locked_at` is older than `stale_lease_minutes` - `attempt_count`
+        is NEVER reset (a crashed attempt still counts toward the bound).
+        Returns the recovered rows so the caller can emit a
+        `notification.outbox_recovered` audit event without any PII (row
+        id, tenant id, how long it was stuck)."""
+        stmt = (
+            update(NotificationOutbox)
+            .where(
+                NotificationOutbox.status == OutboxStatus.PROCESSING,
+                NotificationOutbox.locked_at.is_not(None),
+                NotificationOutbox.locked_at
+                < text(f"now() - interval '{stale_lease_minutes} minutes'"),
+            )
+            .values(status=OutboxStatus.PENDING, locked_at=None, locked_by=None)
+            .returning(NotificationOutbox)
+        )
+        result = self._db.execute(stmt)
+        recovered = list(result.scalars().all())
+        self._db.flush()
+        return recovered
+
+    def cancel_pending_for_aggregate(
+        self, tenant_id: uuid.UUID, aggregate_type: str, aggregate_id: uuid.UUID
+    ) -> list[NotificationOutbox]:
+        """Marks every `PENDING`/`PROCESSING` outbox row for this
+        aggregate `CANCELLED` - used on reschedule/cancel/complete/no_show
+        to invalidate obsolete pending reminders (see "Reminder
+        invalidation"). Already-`PROCESSED` rows are never touched."""
+        stmt = (
+            update(NotificationOutbox)
+            .where(
+                NotificationOutbox.tenant_id == tenant_id,
+                NotificationOutbox.aggregate_type == aggregate_type,
+                NotificationOutbox.aggregate_id == aggregate_id,
+                NotificationOutbox.status.in_([OutboxStatus.PENDING, OutboxStatus.PROCESSING]),
+            )
+            .values(status=OutboxStatus.CANCELLED)
+            .returning(NotificationOutbox)
+        )
+        result = self._db.execute(stmt)
+        cancelled = list(result.scalars().all())
+        self._db.flush()
+        return cancelled
+
+    def mark_processed(self, outbox_id: uuid.UUID) -> None:
+        self._db.execute(
+            update(NotificationOutbox)
+            .where(NotificationOutbox.id == outbox_id)
+            .values(status=OutboxStatus.PROCESSED, processed_at=text("now()"))
+        )
+        self._db.flush()
+
+    def mark_retry(
+        self, outbox_id: uuid.UUID, *, available_at: datetime, error_code: str | None
+    ) -> None:
+        self._db.execute(
+            update(NotificationOutbox)
+            .where(NotificationOutbox.id == outbox_id)
+            .values(
+                status=OutboxStatus.PENDING,
+                available_at=available_at,
+                locked_at=None,
+                locked_by=None,
+                last_error_code=error_code,
+            )
+        )
+        self._db.flush()
+
+    def mark_failed(self, outbox_id: uuid.UUID, *, error_code: str | None) -> None:
+        self._db.execute(
+            update(NotificationOutbox)
+            .where(NotificationOutbox.id == outbox_id)
+            .values(status=OutboxStatus.FAILED, last_error_code=error_code)
+        )
+        self._db.flush()
+
+    def increment_attempt_count(self, outbox_id: uuid.UUID) -> None:
+        self._db.execute(
+            update(NotificationOutbox)
+            .where(NotificationOutbox.id == outbox_id)
+            .values(attempt_count=NotificationOutbox.attempt_count + 1)
+        )
+        self._db.flush()
