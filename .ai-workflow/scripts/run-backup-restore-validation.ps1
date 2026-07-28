@@ -123,7 +123,7 @@ $body.Add("# MED-008 backup/restore evidence")
 $body.Add("")
 $body.Add((New-MachineReadableSummaryBlock -Fields $fields))
 $body.Add("")
-$body.Add("Backup file identified only by size/nonempty check above - no filename, path, or DB password is recorded. `patients_present_after_restore`/`appointments_present_after_restore`/`notifications_present_after_restore` are the post-restore smoke test's own endpoint-succeeds checks (see smoke-validation.md's own field definitions) - a real HTTP round trip against the restored database, not an inference from source.")
+$body.Add('Backup file identified only by size/nonempty check above - no filename, path, or DB password is recorded. `patients_present_after_restore`/`appointments_present_after_restore`/`notifications_present_after_restore` are the post-restore smoke test''s own endpoint-succeeds checks (see smoke-validation.md''s own field definitions) - a real HTTP round trip against the restored database, not an inference from source.')
 
 $reportFullPath = Join-Path $repoRoot $ReportPath
 Write-EvidenceReportAtomic -Path $reportFullPath -Content ($body -join "`n")

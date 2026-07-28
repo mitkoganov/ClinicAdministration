@@ -109,7 +109,7 @@ $body.Add("# MED-008 runtime/restart evidence")
 $body.Add("")
 $body.Add((New-MachineReadableSummaryBlock -Fields $fields))
 $body.Add("")
-$body.Add("`documented_env_file_only: true` and `shell_exported_seed_variables: false` together prove this run used only `-EnvFile $EnvFile` (never a shell-exported SEED_*_PASSWORD) for every Compose invocation above.")
+$body.Add("``documented_env_file_only: true`` and ``shell_exported_seed_variables: false`` together prove this run used only ``-EnvFile $EnvFile`` (never a shell-exported SEED_*_PASSWORD) for every Compose invocation above.")
 
 $reportFullPath = Join-Path $repoRoot $ReportPath
 Write-EvidenceReportAtomic -Path $reportFullPath -Content ($body -join "`n")
