@@ -18,7 +18,7 @@ def test_expected_head_matches_known_migration_chain():
 
 def test_current_revision_returns_none_when_table_missing():
     db = MagicMock()
-    db.execute.side_effect = Exception("relation \"alembic_version\" does not exist")
+    db.execute.side_effect = Exception('relation "alembic_version" does not exist')
     assert get_current_database_revision(db) is None
 
 

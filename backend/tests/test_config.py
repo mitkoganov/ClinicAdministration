@@ -106,9 +106,7 @@ def test_resolved_cors_origins_empty_by_default():
 
 
 def test_resolved_cors_origins_splits_and_trims(monkeypatch):
-    monkeypatch.setenv(
-        "CORS_ALLOWED_ORIGINS", " http://localhost:3000 , http://127.0.0.1:3000 ,"
-    )
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", " http://localhost:3000 , http://127.0.0.1:3000 ,")
     assert Settings().resolved_cors_origins() == [
         "http://localhost:3000",
         "http://127.0.0.1:3000",

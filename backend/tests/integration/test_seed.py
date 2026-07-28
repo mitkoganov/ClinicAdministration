@@ -45,10 +45,7 @@ def test_seed_refuses_when_seed_disabled(db_session):
 
 def test_seed_creates_two_tenants(db_session):
     seed(db_session, _test_settings())
-    slugs = {
-        row[0]
-        for row in db_session.execute(select(Tenant.slug)).all()
-    }
+    slugs = {row[0] for row in db_session.execute(select(Tenant.slug)).all()}
     assert PRIMARY_TENANT_SLUG in slugs
     assert ISOLATION_TENANT_SLUG in slugs
 
