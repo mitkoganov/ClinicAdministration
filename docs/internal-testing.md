@@ -133,6 +133,15 @@ only, a placeholder marker, or fails the password policy — unless every
 account is already present, in which case a pure artifact repair (e.g. a
 deleted reminder rule) needs no password variables at all.
 
+**Every supported notification channel is seeded, not just email**
+(MED-008 repair cycle, Codex finding): one reminder rule is created per
+channel in `app.seed.SUPPORTED_PATIENT_FACING_CHANNELS` (currently EMAIL
+and SMS — read from the same `NotificationChannel` enum the rest of the
+codebase uses, never a hand-maintained list), SMS is explicitly turned
+on at the tenant level (it defaults off), and exactly one seeded patient
+prefers SMS so a real, captured SMS message exists alongside the EMAIL
+ones — see "Capture notifications" below.
+
 ## Test accounts
 
 All accounts use the email domain `@internal-test.example.test`; their
@@ -156,16 +165,24 @@ logged-in user instead of via `curl`/pytest.
 
 No real email/SMS is ever sent — the `development_capture` transport is
 the only transport configured in this environment (see
-`app.services.notification_transport`). To see what would have been
-sent:
+`app.services.notification_transport`). Both supported channels are
+represented: the seed reconciles at least one real, terminally-processed
+EMAIL message and one real SMS message (channel resolved from the
+seeded patient's own communication preference, exactly the same
+`preferred_channel` mechanism a real tenant would configure) — never a
+hand-inserted row, always through the real claim/dispatch worker code
+path. To see what would have been sent:
 
 1. Log in as OWNER/MANAGER/OPERATOR (the roles with notification-history
    visibility per the role matrix).
 2. Open **Calendar**, find an appointment, click **Notifications** on
    its card.
-3. The panel shows event type, channel, status, timestamps, and (for
-   roles allowed to see it) the rendered body — this is real data
-   produced by the real dispatch code path during seeding, not a mock.
+3. The panel shows event type, channel (EMAIL or SMS), status,
+   timestamps, and (for roles allowed to see it) the rendered body —
+   this is real data produced by the real dispatch code path during
+   seeding, not a mock. The destination is always masked; no real
+   synthetic phone number is ever dialable and no real synthetic email
+   address ever receives mail.
 
 ## Smoke test
 

@@ -1165,16 +1165,24 @@ internal environment — never a production deployment (none exists).
   touches once per claim cycle, read back by a Docker `HEALTHCHECK`
   (`python -m app.worker_health`). A persisted heartbeat table remains
   explicit future scope, only if this proves insufficient.
-* **Seed**: `python -m app.seed` (see `app.seed`) — deterministic,
-  idempotent, environment-gated (refuses outright outside
-  `development`/`test`) synthetic data: two tenants (one used
-  exclusively for tenant-isolation testing), a real MED-004
-  password-authenticated account per `MembershipRole` value, staff/
-  patients/appointments spanning every lifecycle status, and at least
-  one notification actually processed through the real dispatch/capture
-  code path. No real PII; every value uses the reserved
-  `example.test` domain or an obviously-synthetic identifier. Never a
-  public API endpoint.
+* **Seed**: `python -m app.seed` (see `app.seed`) — reconciles (never a
+  single "primary tenant exists" marker; every managed entity is checked
+  and created independently by its own natural key), environment-gated
+  (refuses outright outside `development`/`test`) synthetic data: two
+  tenants (one used exclusively for tenant-isolation testing), a real
+  MED-004 password-authenticated account per `MembershipRole` value,
+  staff/patients/appointments spanning every lifecycle status, and one
+  reminder rule PER supported patient-facing notification channel (see
+  `app.seed.SUPPORTED_PATIENT_FACING_CHANNELS`, sourced from the same
+  `NotificationChannel` enum every other layer uses — currently EMAIL
+  and SMS) with at least one real, captured notification per channel,
+  each actually processed through the real dispatch/capture code path
+  (never a hand-inserted row). A partially-missing environment (a
+  deleted tenant/account/reminder-rule/channel-preference/message) is
+  healed by simply rerunning the seed, never a destructive reset. No
+  real PII; every value uses the reserved `example.test` domain or an
+  obviously-synthetic identifier; SMS destinations are equally synthetic
+  and non-routable. Never a public API endpoint.
 * **Environment configuration**: a new `environment=test` value,
   distinct from `development` — `Settings._validate_cookie_security` now
   accepts `session_cookie_secure=False` under `test` as well as

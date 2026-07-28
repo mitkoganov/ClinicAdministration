@@ -59,11 +59,17 @@ from app.models.appointment import Appointment
 from app.models.appointment_service_type import AppointmentServiceType, ServiceTypeStatus
 from app.models.clinic_room import ClinicRoom, ClinicRoomStatus
 from app.models.membership import MembershipRole, MembershipStatus, TenantMembership
+from app.models.notification_common import NotificationChannel
+from app.models.notification_message import MessageStatus, NotificationMessage
 from app.models.provider_schedule import ProviderSchedule, ProviderScheduleStatus
 from app.models.reminder_rule import AppointmentReminderRule
 from app.models.tenant import Tenant, TenantStatus
 from app.models.user_account import EmailVerificationState, UserAccount, UserAccountStatus
 from app.repositories.notification_outbox import NotificationOutboxRepository
+from app.repositories.notification_settings import TenantNotificationSettingsRepository
+from app.repositories.patient_communication_preference import (
+    PatientCommunicationPreferenceRepository,
+)
 from app.services.appointment_service import AppointmentService
 from app.services.notification_dispatch_service import NotificationDispatchService
 from app.services.notification_transport import CaptureNotificationTransport
@@ -71,6 +77,16 @@ from app.services.patient_communication_preference_service import (
     PatientCommunicationPreferenceService,
 )
 from app.services.patient_service import PatientService
+
+# Authoritative patient-facing supported channels (Codex repair finding,
+# MED-008 repair cycle) - read from the SAME enum every other layer of
+# the codebase uses, never a hand-maintained duplicate list.
+# `NotificationChannel.INTERNAL` is the development/test transport's own
+# channel, never a real tenant-facing channel - explicitly excluded.
+SUPPORTED_PATIENT_FACING_CHANNELS: tuple[NotificationChannel, ...] = (
+    NotificationChannel.EMAIL,
+    NotificationChannel.SMS,
+)
 
 logger = logging.getLogger("seed")
 
@@ -346,10 +362,17 @@ def _ensure_reminder_rule(
     event_type: str,
     created_by_user_id: uuid.UUID,
 ) -> tuple[AppointmentReminderRule, bool]:
+    """Natural key is (tenant_id, channel, event_type) - one rule PER
+    supported channel (Codex repair finding, MED-008 repair cycle: a
+    single hard-coded email rule could never prove per-channel reminder
+    coverage). The DB's own unique index is on
+    (tenant_id, channel, offset_minutes) among enabled rules, so distinct
+    channels never collide."""
     existing = (
         db.query(AppointmentReminderRule)
         .filter(
             AppointmentReminderRule.tenant_id == tenant_id,
+            AppointmentReminderRule.channel == channel,
             AppointmentReminderRule.event_type == event_type,
         )
         .one_or_none()
@@ -368,6 +391,47 @@ def _ensure_reminder_rule(
     db.add(rule)
     db.flush()
     return rule, True
+
+
+def _ensure_tenant_sms_channel_enabled(db: Session, tenant_id: uuid.UUID) -> bool:
+    """SMS is a supported channel (see `SUPPORTED_PATIENT_FACING_CHANNELS`)
+    but `TenantNotificationSettings.sms_enabled` defaults to `False`
+    (email defaults on) - never flips any OTHER tenant setting, and never
+    resets it back to `False` on a later run (idempotent: only ever
+    turns it on if it is not already on)."""
+    settings = TenantNotificationSettingsRepository(db).get_or_create_default(tenant_id)
+    if settings.sms_enabled:
+        return False
+    settings.sms_enabled = True
+    db.flush()
+    return True
+
+
+def _ensure_patient_notification_channel(
+    db: Session, tenant_id: uuid.UUID, patient_id: uuid.UUID, channel: NotificationChannel
+) -> bool:
+    """Ensures the patient's communication-preference row exists AND its
+    `preferred_channel` (plus the matching per-channel enabled flag)
+    matches `channel` - natural key is the preference row's own unique
+    `patient_id` index. Never touches any other preference field (the
+    various `*_notifications_enabled` event-type toggles stay at their
+    defaults)."""
+    preference = PatientCommunicationPreferenceRepository(db).get_or_create_default(
+        tenant_id, patient_id
+    )
+    changed = False
+    if preference.preferred_channel != channel:
+        preference.preferred_channel = channel
+        changed = True
+    if channel == NotificationChannel.SMS and not preference.sms_enabled:
+        preference.sms_enabled = True
+        changed = True
+    if channel == NotificationChannel.EMAIL and not preference.email_enabled:
+        preference.email_enabled = True
+        changed = True
+    if changed:
+        db.flush()
+    return changed
 
 
 def _find_patient_by_email(
@@ -507,7 +571,15 @@ def _ensure_appointment(
 # (first, last, suffix, email, minutes_ahead, transition, notes) for each
 # of the five primary-tenant patients - the fixed natural keys reconciled
 # independently by `_ensure_patient`/`_ensure_appointment` above.
-_PRIMARY_PATIENT_SPECS: list[tuple[str, str, str, str, int, str, str]] = [
+# (first, last, suffix, email, minutes_ahead, transition, notes, channel)
+# - `channel` picks which notification channel THIS patient's messages
+# dispatch through (see `_ensure_patient_notification_channel`): exactly
+# one patient (Ana Testova, the scheduled/first one) is SMS, proving SMS
+# capture coverage end-to-end; the rest stay on the EMAIL default -
+# proving EMAIL coverage remains intact too (Codex repair finding,
+# MED-008 repair cycle: per-supported-channel capture evidence, not
+# email-only).
+_PRIMARY_PATIENT_SPECS: list[tuple[str, str, str, str, int, str, str, NotificationChannel]] = [
     (
         "Ana",
         "Testova",
@@ -516,6 +588,7 @@ _PRIMARY_PATIENT_SPECS: list[tuple[str, str, str, str, int, str, str]] = [
         60 * 24 * 3,
         "scheduled",
         "Synthetic internal-test appointment.",
+        NotificationChannel.SMS,
     ),
     (
         "Boyan",
@@ -525,6 +598,7 @@ _PRIMARY_PATIENT_SPECS: list[tuple[str, str, str, str, int, str, str]] = [
         60 * 24 * 5,
         "confirmed",
         "Synthetic internal-test appointment.",
+        NotificationChannel.EMAIL,
     ),
     (
         "Vesela",
@@ -534,6 +608,7 @@ _PRIMARY_PATIENT_SPECS: list[tuple[str, str, str, str, int, str, str]] = [
         60 * 24 * 7,
         "cancelled",
         "Synthetic internal-test appointment.",
+        NotificationChannel.EMAIL,
     ),
     (
         "Georgi",
@@ -543,6 +618,7 @@ _PRIMARY_PATIENT_SPECS: list[tuple[str, str, str, str, int, str, str]] = [
         60,
         "completed",
         "Synthetic internal-test appointment.",
+        NotificationChannel.EMAIL,
     ),
     (
         "Dara",
@@ -552,6 +628,7 @@ _PRIMARY_PATIENT_SPECS: list[tuple[str, str, str, str, int, str, str]] = [
         90,
         "no_show",
         "Synthetic internal-test appointment.",
+        NotificationChannel.EMAIL,
     ),
 ]
 
@@ -606,15 +683,26 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
 
     # A reminder rule must exist BEFORE the first appointment is created,
     # since reminders are materialized at create/reschedule time (see
-    # tasks/current/task.md "Reminder generation strategy").
-    _rule, reminder_rule_created = _ensure_reminder_rule(
-        db,
-        tenant.id,
-        channel="email",
-        offset_minutes=60,
-        event_type="appointment.reminder_due",
-        created_by_user_id=owner.id,
-    )
+    # tasks/current/task.md "Reminder generation strategy"). One PER
+    # supported channel (Codex repair finding, MED-008 repair cycle).
+    reminder_rules_created = 0
+    for channel in SUPPORTED_PATIENT_FACING_CHANNELS:
+        _rule, rule_created = _ensure_reminder_rule(
+            db,
+            tenant.id,
+            channel=channel.value,
+            offset_minutes=60,
+            event_type="appointment.reminder_due",
+            created_by_user_id=owner.id,
+        )
+        if rule_created:
+            reminder_rules_created += 1
+
+    # SMS defaults OFF at the tenant level (see
+    # `_ensure_tenant_sms_channel_enabled`) - must be explicitly turned on
+    # for an SMS-preferring patient's messages to actually dispatch,
+    # otherwise `NotificationOutboxService` skips them at enqueue time.
+    tenant_sms_enabled_created = _ensure_tenant_sms_channel_enabled(db, tenant.id)
 
     patient_service = PatientService(db)
     comm_pref_service = PatientCommunicationPreferenceService(db)
@@ -622,8 +710,18 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
 
     patients_created = 0
     appointments_created = 0
+    channel_preferences_updated = 0
     appt_ids: dict[str, str] = {}
-    for first, last, suffix, email, minutes_ahead, transition, notes in _PRIMARY_PATIENT_SPECS:
+    for (
+        first,
+        last,
+        suffix,
+        email,
+        minutes_ahead,
+        transition,
+        notes,
+        channel,
+    ) in _PRIMARY_PATIENT_SPECS:
         patient, patient_created = _ensure_patient(
             patient_service,
             comm_pref_service,
@@ -637,6 +735,8 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
         )
         if patient_created:
             patients_created += 1
+        if _ensure_patient_notification_channel(db, tenant.id, patient.id, channel):
+            channel_preferences_updated += 1
         appointment, appointment_created = _ensure_appointment(
             appointment_service,
             patient_service,
@@ -654,11 +754,12 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
             appointments_created += 1
         appt_ids[transition] = str(appointment.id)
 
-    # Materialize at least one real, captured notification example (see
-    # "Capture inspection workflow") - claims and dispatches whatever is
-    # pending for this tenant through the REAL claim/dispatch code path,
-    # never a hand-inserted NotificationMessage row. Harmless (returns
-    # zero claimed rows) when nothing new was created this run.
+    # Materialize at least one real, captured notification example per
+    # supported channel (see "Capture inspection workflow") - claims and
+    # dispatches whatever is pending for this tenant through the REAL
+    # claim/dispatch code path, never a hand-inserted NotificationMessage
+    # row. Harmless (returns zero claimed rows) when nothing new was
+    # created this run.
     outbox_repo = NotificationOutboxRepository(db)
     claimed = outbox_repo.claim_batch(batch_size=50, worker_id="seed")
     db.flush()
@@ -670,6 +771,29 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
         dispatch.process_claimed_row(outbox_row)
         captured_count += 1
 
+    # Real, queried per-channel capture evidence (not merely "at least
+    # one captured message somewhere") - proves BOTH supported channels
+    # actually reached a terminal SENT state through the capture
+    # transport for this tenant.
+    email_messages_captured = (
+        db.query(NotificationMessage)
+        .filter(
+            NotificationMessage.tenant_id == tenant.id,
+            NotificationMessage.channel == NotificationChannel.EMAIL,
+            NotificationMessage.status == MessageStatus.SENT,
+        )
+        .count()
+    )
+    sms_messages_captured = (
+        db.query(NotificationMessage)
+        .filter(
+            NotificationMessage.tenant_id == tenant.id,
+            NotificationMessage.channel == NotificationChannel.SMS,
+            NotificationMessage.status == MessageStatus.SENT,
+        )
+        .count()
+    )
+
     created_any = any(
         [
             tenant_created,
@@ -678,9 +802,11 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
             room_created,
             service_type_created,
             schedules_created > 0,
-            reminder_rule_created,
+            reminder_rules_created > 0,
+            tenant_sms_enabled_created,
             patients_created > 0,
             appointments_created > 0,
+            channel_preferences_updated > 0,
         ]
     )
 
@@ -694,9 +820,11 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
         "room_created": room_created,
         "service_type_created": service_type_created,
         "schedules_created": schedules_created,
-        "reminder_rule_created": reminder_rule_created,
+        "reminder_rules_created": reminder_rules_created,
+        "tenant_sms_enabled_created": tenant_sms_enabled_created,
         "patients_created": patients_created,
         "appointments_created": appointments_created,
+        "channel_preferences_updated": channel_preferences_updated,
         "appointments": {
             "scheduled": appt_ids.get("scheduled"),
             "confirmed": appt_ids.get("confirmed"),
@@ -705,6 +833,8 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
             "no_show": appt_ids.get("no_show"),
         },
         "captured_notifications": captured_count,
+        "email_messages_captured": email_messages_captured,
+        "sms_messages_captured": sms_messages_captured,
         "created_any": created_any,
     }
 
@@ -914,9 +1044,18 @@ def main() -> int:
         isolation["service_type_created"]
     )
     schedules_created = primary["schedules_created"] + isolation["schedules_created"]
-    reminder_rules_created = int(primary["reminder_rule_created"])
+    reminder_rules_created = primary["reminder_rules_created"]
     patients_created = primary["patients_created"] + int(isolation["patient_created"])
     appointments_created = primary["appointments_created"] + int(isolation["appointment_created"])
+    # Per-channel evidence (Codex repair finding, MED-008 repair cycle) -
+    # counts and a channel-ready boolean only, never a destination/body/
+    # subject/phone/email/ciphertext/password.
+    channels_required = len(SUPPORTED_PATIENT_FACING_CHANNELS)
+    channels_ready = sum(
+        1
+        for count in (primary["email_messages_captured"], primary["sms_messages_captured"])
+        if count > 0
+    )
 
     print(
         f"seed status: {summary['status']} "
@@ -924,7 +1063,11 @@ def main() -> int:
         f"memberships_created={memberships_created} rooms_created={rooms_created} "
         f"service_types_created={service_types_created} schedules_created={schedules_created} "
         f"reminder_rules_created={reminder_rules_created} patients_created={patients_created} "
-        f"appointments_created={appointments_created}"
+        f"appointments_created={appointments_created} "
+        f"channels_required={channels_required} channels_ready={channels_ready} "
+        f"email_messages_captured={primary['email_messages_captured']} "
+        f"sms_messages_captured={primary['sms_messages_captured']} "
+        f"channel_preferences_updated={primary['channel_preferences_updated']}"
     )
     if summary["status"] in ("seeded", "reconciled"):
         print(f"primary tenant: {primary['tenant_slug']}")

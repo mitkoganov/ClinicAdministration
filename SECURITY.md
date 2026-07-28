@@ -683,6 +683,21 @@ begins.
   account's password is never reset by a reconciliation run - see
   `docs/internal-testing.md` → "Rotation"), and never touches a record an
   operator created manually through the UI.
+* **Threat: the internal test environment only ever proving EMAIL
+  channel behavior, leaving SMS completely unseeded and unverified
+  (Codex repair finding, MED-008 repair cycle).** `app.seed` now creates
+  one reminder rule per entry in `SUPPORTED_PATIENT_FACING_CHANNELS`
+  (sourced from the same `NotificationChannel` enum every other layer
+  uses, never a hand-maintained duplicate list) and ensures at least one
+  seeded patient prefers SMS, so a real, captured, terminally-processed
+  message exists for EVERY supported channel - never just email. SMS
+  destinations use the same synthetic, non-routable convention as every
+  other seeded contact value; the `development_capture` transport
+  remains the only transport configured in this environment (see
+  `app.services.notification_transport`) - no real SMS/email provider is
+  added, and no network call of any kind is made for either channel.
+  Destination masking (`destination_masked`) is unchanged and applies
+  identically regardless of channel.
 
 ## Logging
 

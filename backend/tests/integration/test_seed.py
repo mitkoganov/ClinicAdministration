@@ -12,7 +12,9 @@ from app.core.config import Settings
 from app.core.tenant_context import TenantContext
 from app.models.appointment import Appointment, AppointmentStatus
 from app.models.membership import MembershipRole, MembershipStatus, TenantMembership
+from app.models.notification_common import NotificationChannel
 from app.models.notification_message import MessageStatus, NotificationMessage
+from app.models.patient_communication_preference import PatientCommunicationPreference
 from app.models.reminder_rule import AppointmentReminderRule
 from app.models.tenant import Tenant, TenantStatus
 from app.models.user_account import UserAccount
@@ -21,6 +23,7 @@ from app.seed import (
     ISOLATION_OWNER_PASSWORD_ENV_VAR,
     ISOLATION_TENANT_SLUG,
     PRIMARY_TENANT_SLUG,
+    SUPPORTED_PATIENT_FACING_CHANNELS,
     SeedRefusedError,
     seed,
 )
@@ -365,7 +368,7 @@ def test_seed_reconciliation_never_duplicates_accounts_or_memberships(db_session
 
 def test_seed_does_not_require_passwords_for_pure_artifact_repair(db_session, monkeypatch):
     """Every account already present, only a non-account artifact (the
-    reminder rule) is missing - reconciliation must succeed WITHOUT any
+    reminder rules) is missing - reconciliation must succeed WITHOUT any
     SEED_*_PASSWORD variable set at all."""
     seed(db_session, _test_settings())
     db_session.query(AppointmentReminderRule).delete()
@@ -377,8 +380,10 @@ def test_seed_does_not_require_passwords_for_pure_artifact_repair(db_session, mo
     result = seed(db_session, _test_settings())
 
     assert result["status"] == "reconciled"
-    assert result["primary"]["reminder_rule_created"] is True
-    assert db_session.query(AppointmentReminderRule).count() == 1
+    # One rule per supported channel (EMAIL + SMS) - see
+    # app.seed.SUPPORTED_PATIENT_FACING_CHANNELS.
+    assert result["primary"]["reminder_rules_created"] == 2
+    assert db_session.query(AppointmentReminderRule).count() == 2
 
 
 def test_seed_reconciliation_preserves_a_manually_created_patient(db_session):
@@ -453,3 +458,365 @@ def test_seed_reconciliation_rolls_back_before_any_service_layer_commit(db_sessi
     assert db_session.query(Tenant).count() == 0
     assert db_session.query(UserAccount).count() == 0
     assert db_session.query(TenantMembership).count() == 0
+
+
+# --- Per-supported-channel seed/capture coverage (Codex repair finding,
+# MED-008 repair cycle) - the seed used to materialize captured
+# notification evidence for a single hard-coded EMAIL reminder rule
+# only, so the internal test environment could never actually prove SMS
+# channel behavior end-to-end. These tests prove BOTH supported channels
+# (see app.seed.SUPPORTED_PATIENT_FACING_CHANNELS, sourced from the same
+# NotificationChannel enum every other layer uses) produce real,
+# terminally-processed, captured evidence.
+
+
+def _primary_tenant(db_session) -> Tenant:
+    return db_session.query(Tenant).filter(Tenant.slug == PRIMARY_TENANT_SLUG).one()
+
+
+def test_seed_supported_channels_match_authoritative_enum():
+    assert set(SUPPORTED_PATIENT_FACING_CHANNELS) == {
+        NotificationChannel.EMAIL,
+        NotificationChannel.SMS,
+    }
+    assert NotificationChannel.INTERNAL not in SUPPORTED_PATIENT_FACING_CHANNELS
+
+
+def test_seed_creates_one_reminder_rule_per_supported_channel(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    rules = (
+        db_session.query(AppointmentReminderRule)
+        .filter(AppointmentReminderRule.tenant_id == primary.id)
+        .all()
+    )
+    channels = {rule.channel for rule in rules}
+    assert channels == {"email", "sms"}
+
+
+def test_seed_produces_a_captured_email_notification(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    email_messages = (
+        db_session.query(NotificationMessage)
+        .filter(
+            NotificationMessage.tenant_id == primary.id,
+            NotificationMessage.channel == NotificationChannel.EMAIL,
+            NotificationMessage.status == MessageStatus.SENT,
+        )
+        .all()
+    )
+    assert len(email_messages) >= 1
+    for message in email_messages:
+        assert message.destination_masked  # never a blank/missing mask
+
+
+def test_seed_produces_a_captured_sms_notification(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    sms_messages = (
+        db_session.query(NotificationMessage)
+        .filter(
+            NotificationMessage.tenant_id == primary.id,
+            NotificationMessage.channel == NotificationChannel.SMS,
+            NotificationMessage.status == MessageStatus.SENT,
+        )
+        .all()
+    )
+    assert len(sms_messages) >= 1
+    for message in sms_messages:
+        assert message.destination_masked
+
+
+def test_seed_both_channels_use_capture_transport_only(db_session):
+    """Every delivery attempt's own `transport` field must say "capture" -
+    never a real provider name - for both channels (see
+    app.services.notification_transport.CaptureNotificationTransport)."""
+    from app.models.notification_delivery_attempt import NotificationDeliveryAttempt
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    attempts = (
+        db_session.query(NotificationDeliveryAttempt)
+        .filter(NotificationDeliveryAttempt.tenant_id == primary.id)
+        .all()
+    )
+    assert len(attempts) >= 2  # at least one EMAIL + one SMS attempt
+    for attempt in attempts:
+        assert attempt.transport == "development_capture"
+
+
+def test_seed_tenant_sms_channel_is_enabled(db_session):
+    from app.services.notification_settings_service import NotificationSettingsService
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    settings = NotificationSettingsService(db_session).get_or_create(primary.id)
+    assert settings.sms_enabled is True
+    assert settings.email_enabled is True
+
+
+def test_seed_repeated_run_does_not_duplicate_channel_artifacts(db_session):
+    seed(db_session, _test_settings())
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    assert (
+        db_session.query(AppointmentReminderRule)
+        .filter(AppointmentReminderRule.tenant_id == primary.id)
+        .count()
+        == 2
+    )
+    email_count = (
+        db_session.query(NotificationMessage)
+        .filter(
+            NotificationMessage.tenant_id == primary.id,
+            NotificationMessage.channel == NotificationChannel.EMAIL,
+            NotificationMessage.status == MessageStatus.SENT,
+        )
+        .count()
+    )
+    sms_count = (
+        db_session.query(NotificationMessage)
+        .filter(
+            NotificationMessage.tenant_id == primary.id,
+            NotificationMessage.channel == NotificationChannel.SMS,
+            NotificationMessage.status == MessageStatus.SENT,
+        )
+        .count()
+    )
+    # A second run must not create a second round of messages for
+    # already-existing patients/appointments.
+    reseed_result = seed(db_session, _test_settings())
+    assert reseed_result["status"] == "already_seeded"
+    assert (
+        db_session.query(NotificationMessage)
+        .filter(
+            NotificationMessage.tenant_id == primary.id,
+            NotificationMessage.channel == NotificationChannel.EMAIL,
+            NotificationMessage.status == MessageStatus.SENT,
+        )
+        .count()
+        == email_count
+    )
+    assert (
+        db_session.query(NotificationMessage)
+        .filter(
+            NotificationMessage.tenant_id == primary.id,
+            NotificationMessage.channel == NotificationChannel.SMS,
+            NotificationMessage.status == MessageStatus.SENT,
+        )
+        .count()
+        == sms_count
+    )
+
+
+def test_seed_reconciles_missing_sms_reminder_rule_only(db_session):
+    """EMAIL rule present, SMS rule deleted - a rerun must recreate only
+    the missing SMS rule."""
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    db_session.query(AppointmentReminderRule).filter(
+        AppointmentReminderRule.tenant_id == primary.id, AppointmentReminderRule.channel == "sms"
+    ).delete()
+    db_session.flush()
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "reconciled"
+    rules = (
+        db_session.query(AppointmentReminderRule)
+        .filter(AppointmentReminderRule.tenant_id == primary.id)
+        .all()
+    )
+    assert {r.channel for r in rules} == {"email", "sms"}
+
+
+def test_seed_reconciles_missing_email_reminder_rule_only(db_session):
+    """SMS rule present, EMAIL rule deleted - a rerun must recreate only
+    the missing EMAIL rule, never duplicate SMS."""
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    db_session.query(AppointmentReminderRule).filter(
+        AppointmentReminderRule.tenant_id == primary.id, AppointmentReminderRule.channel == "email"
+    ).delete()
+    db_session.flush()
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "reconciled"
+    rules = (
+        db_session.query(AppointmentReminderRule)
+        .filter(AppointmentReminderRule.tenant_id == primary.id)
+        .all()
+    )
+    assert {r.channel for r in rules} == {"email", "sms"}
+    sms_rules = [r for r in rules if r.channel == "sms"]
+    assert len(sms_rules) == 1  # never duplicated
+
+
+def test_seed_reconciles_missing_captured_message_for_a_channel(db_session):
+    """A captured SMS message is deleted (its outbox row processed and
+    gone) but the SMS-preferring patient/appointment/rule all remain -
+    a rerun must NOT try to recreate the patient/appointment (they
+    already exist), and must remain already_seeded since this seed
+    design does not re-enqueue a message for an already-processed
+    outbox row (see app.seed's own reconciliation contract: it only
+    creates missing tenants/accounts/memberships/scheduling-records/
+    patients/appointments, not a re-send of an already-terminal
+    message)."""
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    sms_message = (
+        db_session.query(NotificationMessage)
+        .filter(
+            NotificationMessage.tenant_id == primary.id,
+            NotificationMessage.channel == NotificationChannel.SMS,
+        )
+        .first()
+    )
+    assert sms_message is not None
+    db_session.delete(sms_message)
+    db_session.flush()
+
+    result = seed(db_session, _test_settings())
+
+    # No managed tenant/account/membership/scheduling/patient/appointment
+    # artifact was missing - the deleted message alone does not trigger
+    # `created_any`, matching the documented reconciliation contract.
+    assert result["status"] == "already_seeded"
+
+
+def test_seed_manual_notification_preference_survives_unchanged(db_session):
+    """An operator-set communication preference for a manually-created
+    patient (not one of the seed's own fixed natural-key patients) must
+    never be touched by a later reconciliation run."""
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_membership = (
+        db_session.query(TenantMembership)
+        .filter(
+            TenantMembership.tenant_id == primary.id,
+            TenantMembership.role == MembershipRole.OWNER,
+        )
+        .one()
+    )
+    owner_context = TenantContext(
+        user_id=owner_membership.user_id,
+        tenant_id=primary.id,
+        tenant_name=primary.name,
+        membership_id=owner_membership.id,
+        role=MembershipRole.OWNER,
+        membership_status=MembershipStatus.ACTIVE,
+    )
+    manual_patient = PatientService(db_session).create(
+        owner_context,
+        first_name="Manually",
+        last_name="Preferred",
+        middle_name=None,
+        preferred_name=None,
+        date_of_birth=None,
+        administrative_sex=None,
+        primary_phone="+35980000002",
+        email="manually.preferred@example.test",
+        secondary_phone=None,
+        address_line1=None,
+        address_line2=None,
+        city=None,
+        postal_code=None,
+        country_code=None,
+        notes="Operator-created, not part of the seed's managed dataset.",
+        duplicate_override=False,
+        override_reason=None,
+    )
+    preference = (
+        db_session.query(PatientCommunicationPreference)
+        .filter(PatientCommunicationPreference.patient_id == manual_patient.id)
+        .one_or_none()
+    )
+    assert preference is None  # no row yet - the operator never touched preferences
+    db_session.flush()
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "already_seeded"
+    still_absent = (
+        db_session.query(PatientCommunicationPreference)
+        .filter(PatientCommunicationPreference.patient_id == manual_patient.id)
+        .one_or_none()
+    )
+    assert still_absent is None  # seed never touches a patient outside its own spec list
+
+
+def test_seed_notification_history_shows_both_channels_for_owner(db_session):
+    """Minimal proof that the notification-history read path (the same
+    service the API/frontend history panel calls) actually surfaces
+    BOTH channels for their respective patients - not just that rows
+    exist somewhere in the table."""
+    from app.services.notification_history_service import NotificationHistoryService
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_membership = (
+        db_session.query(TenantMembership)
+        .filter(
+            TenantMembership.tenant_id == primary.id,
+            TenantMembership.role == MembershipRole.OWNER,
+        )
+        .one()
+    )
+    owner_context = TenantContext(
+        user_id=owner_membership.user_id,
+        tenant_id=primary.id,
+        tenant_name=primary.name,
+        membership_id=owner_membership.id,
+        role=MembershipRole.OWNER,
+        membership_status=MembershipStatus.ACTIVE,
+    )
+    history = NotificationHistoryService(db_session)
+
+    sms_message = (
+        db_session.query(NotificationMessage)
+        .filter(
+            NotificationMessage.tenant_id == primary.id,
+            NotificationMessage.channel == NotificationChannel.SMS,
+        )
+        .first()
+    )
+    email_message = (
+        db_session.query(NotificationMessage)
+        .filter(
+            NotificationMessage.tenant_id == primary.id,
+            NotificationMessage.channel == NotificationChannel.EMAIL,
+        )
+        .first()
+    )
+    assert sms_message is not None
+    assert email_message is not None
+
+    sms_history, _ = history.list_for_patient(
+        owner_context, sms_message.patient_id, limit=50, offset=0
+    )
+    email_history, _ = history.list_for_patient(
+        owner_context, email_message.patient_id, limit=50, offset=0
+    )
+    assert any(m.channel == NotificationChannel.SMS for m in sms_history)
+    assert any(m.channel == NotificationChannel.EMAIL for m in email_history)
+    for message in [*sms_history, *email_history]:
+        assert message.destination_masked  # never a blank mask, never plaintext
+
+
+def test_seed_isolation_tenant_never_receives_sms_channel_artifacts(db_session):
+    """Tenant isolation extends to notification channel coverage too -
+    the isolation tenant's own patient stays on the EMAIL default; SMS
+    coverage is a primary-tenant-only concern for this task."""
+    seed(db_session, _test_settings())
+    isolation = db_session.query(Tenant).filter(Tenant.slug == ISOLATION_TENANT_SLUG).one()
+    sms_messages = (
+        db_session.query(NotificationMessage)
+        .filter(
+            NotificationMessage.tenant_id == isolation.id,
+            NotificationMessage.channel == NotificationChannel.SMS,
+        )
+        .count()
+    )
+    assert sms_messages == 0
