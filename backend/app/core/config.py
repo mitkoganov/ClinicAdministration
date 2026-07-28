@@ -14,6 +14,18 @@ _SUPPORTED_DB_SCHEMES = ("postgresql+psycopg://", "postgresql+psycopg2://")
 # outside `development`/`test` - the validator below enforces that.
 _INSECURE_DEFAULT_PATIENT_IDENTIFIER_KEY = base64.b64encode(b"\x00" * 32).decode("ascii")
 
+# `test` is the internal test environment's own environment value
+# (MED-008): a real, plain-HTTP-localhost-by-default deployment that is
+# NOT `development` (it must NOT enable the development-identity bypass -
+# see `Settings._validate_development_identity` - since it exists
+# specifically to exercise the real MED-004 login flow), but also cannot
+# demand a browser-trusted TLS certificate the way a real production
+# deployment must (see task.md "Configuration strategy"). `development`/
+# `test` are therefore BOTH allowed to run with `session_cookie_secure=
+# False`; every other environment value still fails closed exactly as
+# before - production policy is not weakened.
+_COOKIE_INSECURE_ALLOWED_ENVIRONMENTS = ("development", "test")
+
 
 class Settings(BaseSettings):
     """Environment-driven application settings. No default touches a real
@@ -33,6 +45,19 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO")
 
     development_identity_enabled: bool = Field(default=False)
+
+    # --- MED-008: internal test environment ------------------------------
+    # `app_version` is a safe, non-secret build identifier (e.g. a git
+    # commit SHA) surfaced only through /ready's operational summary -
+    # never a path to a secret. `seed_enabled` gates
+    # `python -m app.seed` (see app.seed) - mirrors
+    # `development_identity_enabled`'s own fail-closed-outside-development
+    # shape, extended to also allow `environment == "test"` (the internal
+    # test environment's own value - see `_validate_cookie_security`
+    # below for why `test` is a first-class value here, distinct from
+    # `development`).
+    app_version: str = Field(default="dev")
+    seed_enabled: bool = Field(default=False)
 
     # --- MED-004: production authentication -----------------------------
     # Server-side session lifetimes (see app.services.session_service).
@@ -94,11 +119,15 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_cookie_security(self) -> "Settings":
-        if not self.session_cookie_secure and self.environment != "development":
+        if (
+            not self.session_cookie_secure
+            and self.environment not in _COOKIE_INSECURE_ALLOWED_ENVIRONMENTS
+        ):
             raise ValueError(
-                "session_cookie_secure=False requires environment='development'; "
-                "refusing to start with an insecure (non-Secure) session cookie "
-                f"outside local development under environment={self.environment!r}"
+                "session_cookie_secure=False requires environment in "
+                f"{_COOKIE_INSECURE_ALLOWED_ENVIRONMENTS!r}; refusing to start "
+                "with an insecure (non-Secure) session cookie under "
+                f"environment={self.environment!r}"
             )
         return self
 
@@ -118,6 +147,16 @@ class Settings(BaseSettings):
                 "development_identity_enabled requires environment='development'; "
                 "refusing to start with a non-production-safe identity provider "
                 f"enabled under environment={self.environment!r}"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_seed_enabled(self) -> "Settings":
+        if self.seed_enabled and self.environment not in ("development", "test"):
+            raise ValueError(
+                "seed_enabled requires environment in ('development', 'test'); "
+                "refusing to allow synthetic-data seeding outside a test-safe "
+                f"environment (got environment={self.environment!r})"
             )
         return self
 
