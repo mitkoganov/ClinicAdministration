@@ -14,6 +14,14 @@
 #   pwsh -NoProfile -File .ai-workflow/scripts/run-smoke-test.ps1
 #   pwsh -NoProfile -File .ai-workflow/scripts/run-smoke-test.ps1 -BackendUrl http://localhost:8000 -FrontendUrl http://localhost:3000
 #   pwsh -NoProfile -File .ai-workflow/scripts/run-smoke-test.ps1 -EnvFile .env.test-environment
+#   pwsh -NoProfile -File .ai-workflow/scripts/run-smoke-test.ps1 -ReportPath "reports/feature-med-008-internal-test-environment-e2e-stabilization/smoke-validation.md"
+#
+# -ReportPath (MED-008 repair cycle, Codex finding: this test was run
+# live but its result was never persisted, so a review could not verify
+# it had actually happened) - writes a compact, deterministic,
+# credential-free evidence report (see lib/Evidence.ps1) atomically,
+# whether this run passes or fails. Optional - omit it to run exactly as
+# before.
 #
 # Exit code is non-zero on the first failing step. Never dumps cookies,
 # passwords, or response bodies that could contain PII - only concise
@@ -31,12 +39,16 @@ param(
     [string]$FrontendUrl = "http://127.0.0.1:3000",
     [string]$OwnerEmail = "owner@internal-test.example.test",
     [int]$TimeoutSeconds = 10,
-    [string]$EnvFile = ".env.test-environment"
+    [string]$EnvFile = ".env.test-environment",
+    [string]$ReportPath = ""
 )
 
 $ErrorActionPreference = "Stop"
 $stepNumber = 0
 $failed = $false
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+. (Join-Path $PSScriptRoot "lib\Evidence.ps1")
+$stepResults = [ordered]@{}
 
 # Optional: fills in any of the required variables (below) that are not
 # already set in this process's own environment, from `.env.test-
@@ -65,9 +77,11 @@ function Test-Step {
     try {
         & $Action
         Write-Host ("[{0}] PASS - {1}" -f $script:stepNumber, $Name) -ForegroundColor Green
+        $script:stepResults[$Name] = "PASS"
     } catch {
         Write-Host ("[{0}] FAIL - {1}: {2}" -f $script:stepNumber, $Name, $_.Exception.Message) -ForegroundColor Red
         $script:failed = $true
+        $script:stepResults[$Name] = "FAIL"
         throw "Smoke test failed at step $($script:stepNumber): $Name"
     }
 }
@@ -144,10 +158,46 @@ try {
             -Headers $headers -WebSession $session -TimeoutSec $TimeoutSeconds
         if ($response.status -ne "ok") { throw "logout did not return status=ok" }
     }
+    $overallResult = "PASS"
 } catch {
     Write-Host "SMOKE TEST FAILED." -ForegroundColor Red
-    exit 1
+    $overallResult = "FAIL"
 }
+
+if ($ReportPath) {
+    $stepsPassed = ($stepResults.Values | Where-Object { $_ -eq "PASS" }).Count
+    $stepsFailed = ($stepResults.Values | Where-Object { $_ -eq "FAIL" }).Count
+    $fields = [ordered]@{
+        evidence_type              = "smoke"
+        git_commit                 = Get-CurrentGitCommit -RepoRoot $repoRoot
+        environment                = "test"
+        frontend_url               = $FrontendUrl
+        backend_url                = $BackendUrl
+        steps_total                = $stepNumber
+        steps_passed               = $stepsPassed
+        steps_failed               = $stepsFailed
+        migration_up_to_date       = [bool]($readyBody -and $readyBody.migration_up_to_date)
+        login_result               = if ($stepResults.Contains("login succeeds")) { $stepResults["login succeeds"] } else { "NOT_RUN" }
+        tenant_context_result      = if ($stepResults.Contains("tenant context resolves")) { $stepResults["tenant context resolves"] } else { "NOT_RUN" }
+        patients_result            = if ($stepResults.Contains("patients endpoint succeeds")) { $stepResults["patients endpoint succeeds"] } else { "NOT_RUN" }
+        appointments_result        = if ($stepResults.Contains("appointments endpoint succeeds")) { $stepResults["appointments endpoint succeeds"] } else { "NOT_RUN" }
+        notification_result        = if ($stepResults.Contains("notification settings endpoint succeeds")) { $stepResults["notification settings endpoint succeeds"] } else { "NOT_RUN" }
+        logout_result              = if ($stepResults.Contains("logout succeeds")) { $stepResults["logout succeeds"] } else { "NOT_RUN" }
+        overall_result             = $overallResult
+        completed_at_utc           = Get-UtcTimestamp
+    }
+    $body = [System.Collections.Generic.List[string]]::new()
+    $body.Add("# MED-008 smoke test evidence")
+    $body.Add("")
+    $body.Add((New-MachineReadableSummaryBlock -Fields $fields))
+    $body.Add("")
+    $body.Add("No credentials, cookies, tokens, or response bodies are recorded above - only step names and PASS/FAIL/NOT_RUN outcomes (see run-smoke-test.ps1's own header comment).")
+    $reportFullPath = Join-Path $repoRoot $ReportPath
+    Write-EvidenceReportAtomic -Path $reportFullPath -Content ($body -join "`n")
+    Write-Host "Smoke evidence written to $ReportPath" -ForegroundColor Cyan
+}
+
+if ($overallResult -ne "PASS") { exit 1 }
 
 Write-Host "All $stepNumber smoke-test steps passed." -ForegroundColor Green
 exit 0

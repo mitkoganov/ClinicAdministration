@@ -235,7 +235,15 @@ function Get-CompactEvidence {
 # general reports/ exclusion. Adding a new evidence file requires editing
 # this list AND adding its own Add-EvidenceSection call site, so arbitrary
 # files under reports/ can never bypass exclusion implicitly.
-$EvidenceAllowlist = @("reports/quality-gates-latest.md", "reports/migration-validation-latest.md")
+$EvidenceAllowlist = @(
+    "reports/quality-gates-latest.md",
+    "reports/migration-validation-latest.md",
+    "reports/feature-med-008-internal-test-environment-e2e-stabilization/smoke-validation.md",
+    "reports/feature-med-008-internal-test-environment-e2e-stabilization/playwright-validation.md",
+    "reports/feature-med-008-internal-test-environment-e2e-stabilization/backup-restore-validation.md",
+    "reports/feature-med-008-internal-test-environment-e2e-stabilization/runtime-validation.md",
+    "reports/feature-med-008-internal-test-environment-e2e-stabilization/acceptance-summary.md"
+)
 
 $governingDocs = @("AGENTS.md", "CLAUDE.md", "ARCHITECTURE.md", "SECURITY.md", "tasks\current\task.md")
 
@@ -906,6 +914,75 @@ function Build-ReviewPacket {
         Add-Omitted -RelPath "reports/migration-validation-latest.md" -Reason "not found"
     }
 
+    # --- MED-008 persisted acceptance evidence (Codex repair finding:
+    # smoke/Playwright/backup-restore/runtime checks were run live but
+    # never persisted, so a review could not verify they had actually
+    # happened). Same Get-CompactEvidence pattern as quality-gates/
+    # migration above, PLUS a freshness check: each report's own
+    # `git_commit` field must match the actual commit under review here -
+    # never a stale PASS report left over from an earlier commit.
+    $effectiveTargetCommit = if ($toCommitResolved) { $toCommitResolved } else { ((& git -C $RepoRoot rev-parse HEAD) | Out-String).Trim() }
+    $med008EvidenceDir = "reports\feature-med-008-internal-test-environment-e2e-stabilization"
+    $med008EvidenceSpecs = @(
+        @{
+            File         = "smoke-validation.md"
+            Title        = "MED-008 smoke test evidence"
+            RequiredKeys = @("evidence_type", "git_commit", "overall_result", "steps_total", "steps_passed", "steps_failed")
+            PassKeys     = @("overall_result")
+        },
+        @{
+            File         = "playwright-validation.md"
+            Title        = "MED-008 Playwright E2E evidence"
+            RequiredKeys = @("evidence_type", "git_commit", "overall_result", "tests_total", "tests_passed", "tests_failed")
+            PassKeys     = @("overall_result")
+        },
+        @{
+            File         = "backup-restore-validation.md"
+            Title        = "MED-008 backup/restore evidence"
+            RequiredKeys = @("evidence_type", "git_commit", "overall_result", "backup_result", "restore_result")
+            PassKeys     = @("overall_result")
+        },
+        @{
+            File         = "runtime-validation.md"
+            Title        = "MED-008 runtime/restart evidence"
+            RequiredKeys = @("evidence_type", "git_commit", "overall_result", "documented_env_file_only", "shell_exported_seed_variables")
+            PassKeys     = @("overall_result")
+        },
+        @{
+            File         = "acceptance-summary.md"
+            Title        = "MED-008 acceptance summary"
+            RequiredKeys = @("task_id", "git_commit", "overall_result", "blocker_defects_open", "critical_defects_open")
+            PassKeys     = @("overall_result")
+        }
+    )
+    foreach ($spec in $med008EvidenceSpecs) {
+        $evidencePath = Join-Path $RepoRoot "$med008EvidenceDir\$($spec.File)"
+        $evidenceRelPath = "$($med008EvidenceDir -replace '\\', '/')/$($spec.File)"
+        if (Test-Path $evidencePath) {
+            $evidenceContent = Get-Content -Raw -Encoding utf8 -Path $evidencePath
+            if ($IncludeVerboseEvidence) {
+                $evFence = Get-SafeFence -Content $evidenceContent
+                $evSectionContent = "$evFence`n$evidenceContent`n$evFence"
+            } else {
+                $evidence = Get-CompactEvidence -RawContent $evidenceContent -RelPath $evidenceRelPath `
+                    -RequiredKeys $spec.RequiredKeys -PassKeys $spec.PassKeys
+                $embeddedCommit = $evidence.Fields["git_commit"]
+                if ($embeddedCommit -ne $effectiveTargetCommit) {
+                    throw "MED-008 evidence '$evidenceRelPath' is STALE: embedded git_commit '$embeddedCommit' does not match the current review target '$effectiveTargetCommit'. Regenerate this report against the current HEAD before running the review - a stale PASS report can never be presented to Codex as covering this commit."
+                }
+                $evFence = Get-SafeFence -Content $evidence.CompactContent
+                $evSectionContent = "$evFence`n$($evidence.CompactContent)`n$evFence"
+            }
+            Add-EvidenceSection -RelPath $evidenceRelPath -Title "$($spec.Title) ($evidenceRelPath)" `
+                -Content $evSectionContent -Tier 1 `
+                -Description "MED-008 acceptance evidence - $(if ($IncludeVerboseEvidence) { 'full raw report' } else { 'compact, hash-verified, freshness-checked summary' })."
+        } else {
+            Add-Section -Title $spec.Title -RelPath $evidenceRelPath `
+                -Content "NOT AVAILABLE - $evidenceRelPath does not exist." -Tier 1
+            Add-Omitted -RelPath $evidenceRelPath -Reason "not found"
+        }
+    }
+
     Add-Section -Title "Claude completion report" -RelPath "(completion report)" `
         -Content "NOT AVAILABLE - the implementation completion report was communicated in the chat session and was not persisted to a file in this repository." -Tier 1
 
@@ -1084,6 +1161,7 @@ function Build-ReviewPacket {
         Renamed = $renamedFiles
         MissingGoverningDocsCount = $missingGoverningDocs.Count
         GoverningDocsCount = $governingDocs.Count
+        EffectiveTargetCommit = $effectiveTargetCommit
     }
 }
 
@@ -1761,6 +1839,55 @@ if ($DryRun) {
     }
     Write-Host "Codex was NOT invoked (-DryRun)."
     exit 0
+}
+
+# ---------------------------------------------------------------------------
+# MED-008 evidence-completeness gate (Codex repair finding: smoke/
+# Playwright/backup-restore/runtime evidence was run live but never
+# persisted, so a real review could proceed with no proof those gates
+# actually passed). A REAL Codex invocation refuses to start at all - not
+# merely a Tier-1 "NOT AVAILABLE" placeholder section - unless every one
+# of these five reports exists, has overall_result: PASS, and embeds the
+# exact commit under review. This intentionally duplicates part of the
+# Get-CompactEvidence embedding above (which already throws on a stale/
+# failing report if the file DOES exist) with an explicit existence
+# check up front, so a MISSING report produces a clear, named pre-flight
+# error instead of only showing up as an easy-to-miss "Omitted" line.
+# ---------------------------------------------------------------------------
+$med008RequiredReports = @(
+    "reports\feature-med-008-internal-test-environment-e2e-stabilization\smoke-validation.md",
+    "reports\feature-med-008-internal-test-environment-e2e-stabilization\playwright-validation.md",
+    "reports\feature-med-008-internal-test-environment-e2e-stabilization\backup-restore-validation.md",
+    "reports\feature-med-008-internal-test-environment-e2e-stabilization\runtime-validation.md",
+    "reports\feature-med-008-internal-test-environment-e2e-stabilization\acceptance-summary.md"
+)
+$med008MissingOrStale = [System.Collections.Generic.List[string]]::new()
+$effectiveTargetCommit = $packet.EffectiveTargetCommit
+foreach ($relReportPath in $med008RequiredReports) {
+    $fullReportPath = Join-Path $root $relReportPath
+    if (-not (Test-Path $fullReportPath)) {
+        $med008MissingOrStale.Add("$relReportPath does not exist - generate it first (see docs/internal-testing.md).")
+        continue
+    }
+    $reportContent = Get-Content -Raw -Encoding utf8 -Path $fullReportPath
+    $reportFields = Get-MachineReadableSummaryBlock -RawContent $reportContent
+    if ($null -eq $reportFields) {
+        $med008MissingOrStale.Add("$relReportPath has no '## Machine-readable summary' block.")
+        continue
+    }
+    if ($reportFields["overall_result"] -ne "PASS") {
+        $med008MissingOrStale.Add("$relReportPath has overall_result '$($reportFields['overall_result'])', not PASS.")
+        continue
+    }
+    if ($reportFields.ContainsKey("git_commit") -and $reportFields["git_commit"] -ne $effectiveTargetCommit) {
+        $med008MissingOrStale.Add("$relReportPath is stale: git_commit '$($reportFields['git_commit'])' does not match the current review target '$effectiveTargetCommit'.")
+    }
+}
+if ($med008MissingOrStale.Count -gt 0) {
+    Write-Host "Refusing to invoke Codex: MED-008 acceptance evidence is incomplete or stale:" -ForegroundColor Red
+    foreach ($reason in $med008MissingOrStale) { Write-Host "  - $reason" -ForegroundColor Red }
+    Write-Host "Generate fresh evidence against the current HEAD ($effectiveTargetCommit) before running the official review." -ForegroundColor Red
+    exit 1
 }
 
 $stdinPath = Join-Path $taskReportsDir "codex-review-stdin.tmp.md"

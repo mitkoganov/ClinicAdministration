@@ -23,7 +23,12 @@ export default defineConfig({
   testDir: "./e2e",
   fullyParallel: false,
   retries: 0,
-  reporter: [["list"]],
+  // "json" always runs alongside "list" (MED-008 repair cycle, Codex
+  // finding: results were only ever visible in terminal output, never
+  // persisted) - a small, gitignored (test-results/) byproduct of every
+  // run, converted into compact Markdown evidence by
+  // scripts/convert-playwright-json-to-evidence.ts (see "e2e:evidence").
+  reporter: [["list"], ["json", { outputFile: "test-results/playwright-results.json" }]],
   use: {
     // "localhost", never "127.0.0.1" (MED-008 repair cycle, Codex
     // finding): the backend is reached at NEXT_PUBLIC_API_BASE_URL,
