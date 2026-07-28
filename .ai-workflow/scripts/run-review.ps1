@@ -113,13 +113,124 @@ param(
     [switch]$DryRun, [switch]$ValidateProvenance, [switch]$ValidateDiffCollection,
     [switch]$Incremental, [string]$BaselineCommit, [string]$ToCommit,
     [switch]$ExcludeContextManifest, [switch]$IncludeVerboseEvidence,
-    [switch]$ValidateCompactEvidence
+    [switch]$ValidateCompactEvidence, [string]$TaskId
 )
 
 . "$PSScriptRoot\common.ps1"
 
 $root = Get-RepoRoot
 $fence = [string]::new('`', 3)
+
+# ---------------------------------------------------------------------------
+# Task-scoped evidence gating (MED-008 repair cycle finding: the MED-008
+# evidence-completeness gate previously ran unconditionally for every review,
+# regardless of which task the branch/commit under review actually belongs
+# to - blocking any future non-MED-008 review with irrelevant requirements).
+#
+# Resolution precedence (first match wins - never inferred from anything
+# fragile like packet text mentioning "MED-008", a reports/ directory merely
+# existing, commit history, or a stale reports file being present):
+#   1. An explicit -TaskId parameter.
+#   2. The structured "## 1. Task ID" value in tasks/current/task.md.
+#   3. An exact branch-name prefix match (feature/med-###-...).
+#   4. A safe generic fallback - no task ID, gate disabled.
+#
+# An explicit -TaskId that disagrees with tasks/current/task.md's own Task ID
+# is a conflict and fails safely (throws) rather than silently picking one.
+# ---------------------------------------------------------------------------
+function Get-Med008EvidenceGateFailures {
+    <#
+      The MED-008 evidence-completeness requirement set, factored out so the
+      real preflight gate (main script body, below) and -ValidateDiffCollection
+      scenarios exercise the exact same logic rather than two copies that can
+      drift apart.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][string]$EffectiveTargetCommit
+    )
+    $requiredReports = @(
+        "reports\feature-med-008-internal-test-environment-e2e-stabilization\smoke-validation.md",
+        "reports\feature-med-008-internal-test-environment-e2e-stabilization\playwright-validation.md",
+        "reports\feature-med-008-internal-test-environment-e2e-stabilization\backup-restore-validation.md",
+        "reports\feature-med-008-internal-test-environment-e2e-stabilization\runtime-validation.md",
+        "reports\feature-med-008-internal-test-environment-e2e-stabilization\acceptance-summary.md"
+    )
+    $failures = [System.Collections.Generic.List[string]]::new()
+    foreach ($relReportPath in $requiredReports) {
+        $fullReportPath = Join-Path $RepoRoot $relReportPath
+        if (-not (Test-Path $fullReportPath)) {
+            $failures.Add("$relReportPath does not exist - generate it first (see docs/internal-testing.md).")
+            continue
+        }
+        $reportContent = Get-Content -Raw -Encoding utf8 -Path $fullReportPath
+        $reportFields = Get-MachineReadableSummaryBlock -RawContent $reportContent
+        if ($null -eq $reportFields) {
+            $failures.Add("$relReportPath has no '## Machine-readable summary' block.")
+            continue
+        }
+        if ($reportFields["overall_result"] -ne "PASS") {
+            $failures.Add("$relReportPath has overall_result '$($reportFields['overall_result'])', not PASS.")
+            continue
+        }
+        if ($reportFields.ContainsKey("git_commit") -and $reportFields["git_commit"] -ne $EffectiveTargetCommit) {
+            $failures.Add("$relReportPath is stale: git_commit '$($reportFields['git_commit'])' does not match the current review target '$EffectiveTargetCommit'.")
+        }
+    }
+    return $failures
+}
+
+function Resolve-TaskContext {
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [string]$ExplicitTaskId
+    )
+
+    $branch = ((& git -C $RepoRoot rev-parse --abbrev-ref HEAD) | Out-String).Trim()
+
+    $taskMdId = $null
+    $taskMdPath = Join-Path $RepoRoot "tasks\current\task.md"
+    if (Test-Path $taskMdPath) {
+        $taskMdContent = Get-Content -Raw -Encoding utf8 -Path $taskMdPath
+        if ($taskMdContent -match '(?s)##\s*1\.\s*Task ID(.*?)##\s*2\.' -and $Matches[1] -match '(MED-\d+)') {
+            $taskMdId = $Matches[1].ToUpperInvariant()
+        }
+    }
+
+    $branchTaskId = $null
+    if ($branch -match '^feature/(med-\d+)-') {
+        $branchTaskId = $Matches[1].ToUpperInvariant()
+    }
+
+    $normalizedExplicit = $null
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitTaskId)) {
+        $normalizedExplicit = $ExplicitTaskId.Trim().ToUpperInvariant()
+    }
+
+    if ($normalizedExplicit -and $taskMdId -and $normalizedExplicit -ne $taskMdId) {
+        throw "Task ID conflict: explicit -TaskId '$normalizedExplicit' does not match tasks/current/task.md's Task ID '$taskMdId'. Refusing to guess which one governs this review - pass the correct -TaskId, or update task.md, then re-run."
+    }
+
+    $resolvedTaskId = $null
+    $source = "generic-fallback"
+    if ($normalizedExplicit) {
+        $resolvedTaskId = $normalizedExplicit
+        $source = "explicit-parameter"
+    } elseif ($taskMdId) {
+        $resolvedTaskId = $taskMdId
+        $source = "tasks/current/task.md"
+    } elseif ($branchTaskId) {
+        $resolvedTaskId = $branchTaskId
+        $source = "branch-name-prefix"
+    }
+
+    return @{
+        ResolvedTaskId  = $resolvedTaskId
+        DetectionSource = $source
+        GateEnabled     = ($resolvedTaskId -eq "MED-008")
+        Branch          = $branch
+    }
+}
 
 function Get-SafeFence {
     # MED-008 repair cycle (Codex tooling finding): a fixed 3-backtick
@@ -450,7 +561,8 @@ function Build-ReviewPacket {
         [string]$BaselineCommit,
         [string]$ToCommit,
         [switch]$ExcludeContextManifest,
-        [switch]$IncludeVerboseEvidence
+        [switch]$IncludeVerboseEvidence,
+        [bool]$TaskSpecificEvidenceGateEnabled = $false
     )
 
     $sections = [System.Collections.Generic.List[hashtable]]::new()
@@ -933,65 +1045,76 @@ function Build-ReviewPacket {
     # migration above, PLUS a freshness check: each report's own
     # `git_commit` field must match the actual commit under review here -
     # never a stale PASS report left over from an earlier commit.
+    #
+    # Scoped to $TaskSpecificEvidenceGateEnabled (Codex repair finding: this
+    # previously ran for EVERY review regardless of task, so any non-MED-008
+    # review sharing a repo with stale/missing MED-008 reports would either
+    # be blocked or made to throw on staleness for evidence that has nothing
+    # to do with the task actually under review). When disabled, these five
+    # report paths are simply left out of the packet entirely - they fall
+    # through to the ordinary reports/ directory exclusion like any other
+    # generated file, never specially embedded, checked, or flagged.
     $effectiveTargetCommit = if ($toCommitResolved) { $toCommitResolved } else { ((& git -C $RepoRoot rev-parse HEAD) | Out-String).Trim() }
-    $med008EvidenceDir = "reports\feature-med-008-internal-test-environment-e2e-stabilization"
-    $med008EvidenceSpecs = @(
-        @{
-            File         = "smoke-validation.md"
-            Title        = "MED-008 smoke test evidence"
-            RequiredKeys = @("evidence_type", "git_commit", "overall_result", "steps_total", "steps_passed", "steps_failed")
-            PassKeys     = @("overall_result")
-        },
-        @{
-            File         = "playwright-validation.md"
-            Title        = "MED-008 Playwright E2E evidence"
-            RequiredKeys = @("evidence_type", "git_commit", "overall_result", "tests_total", "tests_passed", "tests_failed")
-            PassKeys     = @("overall_result")
-        },
-        @{
-            File         = "backup-restore-validation.md"
-            Title        = "MED-008 backup/restore evidence"
-            RequiredKeys = @("evidence_type", "git_commit", "overall_result", "backup_result", "restore_result")
-            PassKeys     = @("overall_result")
-        },
-        @{
-            File         = "runtime-validation.md"
-            Title        = "MED-008 runtime/restart evidence"
-            RequiredKeys = @("evidence_type", "git_commit", "overall_result", "documented_env_file_only", "shell_exported_seed_variables")
-            PassKeys     = @("overall_result")
-        },
-        @{
-            File         = "acceptance-summary.md"
-            Title        = "MED-008 acceptance summary"
-            RequiredKeys = @("task_id", "git_commit", "overall_result", "blocker_defects_open", "critical_defects_open")
-            PassKeys     = @("overall_result")
-        }
-    )
-    foreach ($spec in $med008EvidenceSpecs) {
-        $evidencePath = Join-Path $RepoRoot "$med008EvidenceDir\$($spec.File)"
-        $evidenceRelPath = "$($med008EvidenceDir -replace '\\', '/')/$($spec.File)"
-        if (Test-Path $evidencePath) {
-            $evidenceContent = Get-Content -Raw -Encoding utf8 -Path $evidencePath
-            if ($IncludeVerboseEvidence) {
-                $evFence = Get-SafeFence -Content $evidenceContent
-                $evSectionContent = "$evFence`n$evidenceContent`n$evFence"
-            } else {
-                $evidence = Get-CompactEvidence -RawContent $evidenceContent -RelPath $evidenceRelPath `
-                    -RequiredKeys $spec.RequiredKeys -PassKeys $spec.PassKeys
-                $embeddedCommit = $evidence.Fields["git_commit"]
-                if ($embeddedCommit -ne $effectiveTargetCommit) {
-                    throw "MED-008 evidence '$evidenceRelPath' is STALE: embedded git_commit '$embeddedCommit' does not match the current review target '$effectiveTargetCommit'. Regenerate this report against the current HEAD before running the review - a stale PASS report can never be presented to Codex as covering this commit."
-                }
-                $evFence = Get-SafeFence -Content $evidence.CompactContent
-                $evSectionContent = "$evFence`n$($evidence.CompactContent)`n$evFence"
+    if ($TaskSpecificEvidenceGateEnabled) {
+        $med008EvidenceDir = "reports\feature-med-008-internal-test-environment-e2e-stabilization"
+        $med008EvidenceSpecs = @(
+            @{
+                File         = "smoke-validation.md"
+                Title        = "MED-008 smoke test evidence"
+                RequiredKeys = @("evidence_type", "git_commit", "overall_result", "steps_total", "steps_passed", "steps_failed")
+                PassKeys     = @("overall_result")
+            },
+            @{
+                File         = "playwright-validation.md"
+                Title        = "MED-008 Playwright E2E evidence"
+                RequiredKeys = @("evidence_type", "git_commit", "overall_result", "tests_total", "tests_passed", "tests_failed")
+                PassKeys     = @("overall_result")
+            },
+            @{
+                File         = "backup-restore-validation.md"
+                Title        = "MED-008 backup/restore evidence"
+                RequiredKeys = @("evidence_type", "git_commit", "overall_result", "backup_result", "restore_result")
+                PassKeys     = @("overall_result")
+            },
+            @{
+                File         = "runtime-validation.md"
+                Title        = "MED-008 runtime/restart evidence"
+                RequiredKeys = @("evidence_type", "git_commit", "overall_result", "documented_env_file_only", "shell_exported_seed_variables")
+                PassKeys     = @("overall_result")
+            },
+            @{
+                File         = "acceptance-summary.md"
+                Title        = "MED-008 acceptance summary"
+                RequiredKeys = @("task_id", "git_commit", "overall_result", "blocker_defects_open", "critical_defects_open")
+                PassKeys     = @("overall_result")
             }
-            Add-EvidenceSection -RelPath $evidenceRelPath -Title "$($spec.Title) ($evidenceRelPath)" `
-                -Content $evSectionContent -Tier 1 `
-                -Description "MED-008 acceptance evidence - $(if ($IncludeVerboseEvidence) { 'full raw report' } else { 'compact, hash-verified, freshness-checked summary' })."
-        } else {
-            Add-Section -Title $spec.Title -RelPath $evidenceRelPath `
-                -Content "NOT AVAILABLE - $evidenceRelPath does not exist." -Tier 1
-            Add-Omitted -RelPath $evidenceRelPath -Reason "not found"
+        )
+        foreach ($spec in $med008EvidenceSpecs) {
+            $evidencePath = Join-Path $RepoRoot "$med008EvidenceDir\$($spec.File)"
+            $evidenceRelPath = "$($med008EvidenceDir -replace '\\', '/')/$($spec.File)"
+            if (Test-Path $evidencePath) {
+                $evidenceContent = Get-Content -Raw -Encoding utf8 -Path $evidencePath
+                if ($IncludeVerboseEvidence) {
+                    $evFence = Get-SafeFence -Content $evidenceContent
+                    $evSectionContent = "$evFence`n$evidenceContent`n$evFence"
+                } else {
+                    $evidence = Get-CompactEvidence -RawContent $evidenceContent -RelPath $evidenceRelPath `
+                        -RequiredKeys $spec.RequiredKeys -PassKeys $spec.PassKeys
+                    $embeddedCommit = $evidence.Fields["git_commit"]
+                    if ($embeddedCommit -ne $effectiveTargetCommit) {
+                        throw "MED-008 evidence '$evidenceRelPath' is STALE: embedded git_commit '$embeddedCommit' does not match the current review target '$effectiveTargetCommit'. Regenerate this report against the current HEAD before running the review - a stale PASS report can never be presented to Codex as covering this commit."
+                    }
+                    $evFence = Get-SafeFence -Content $evidence.CompactContent
+                    $evSectionContent = "$evFence`n$($evidence.CompactContent)`n$evFence"
+                }
+                Add-EvidenceSection -RelPath $evidenceRelPath -Title "$($spec.Title) ($evidenceRelPath)" `
+                    -Content $evSectionContent -Tier 1 `
+                    -Description "MED-008 acceptance evidence - $(if ($IncludeVerboseEvidence) { 'full raw report' } else { 'compact, hash-verified, freshness-checked summary' })."
+            } else {
+                Add-Section -Title $spec.Title -RelPath $evidenceRelPath `
+                    -Content "NOT AVAILABLE - $evidenceRelPath does not exist." -Tier 1
+                Add-Omitted -RelPath $evidenceRelPath -Reason "not found"
+            }
         }
     }
 
@@ -1174,6 +1297,7 @@ function Build-ReviewPacket {
         MissingGoverningDocsCount = $missingGoverningDocs.Count
         GoverningDocsCount = $governingDocs.Count
         EffectiveTargetCommit = $effectiveTargetCommit
+        TaskSpecificEvidenceGateEnabled = $TaskSpecificEvidenceGateEnabled
     }
 }
 
@@ -1446,6 +1570,156 @@ if ($ValidateDiffCollection) {
         } elseif ($selfFencedSection.Content -notmatch [regex]::Escape("This line comes AFTER the internal fence and must still be present.")) {
             $failures.Add("Scenario 22: content after the file's own internal triple-backtick fence was truncated - Get-SafeFence did not widen the wrapping fence.")
         }
+
+        # ---------------------------------------------------------------
+        # 23-28: task-scoped MED-008 evidence gating (Codex repair finding:
+        # the gate previously ran unconditionally for every review). These
+        # scenarios exercise Resolve-TaskContext and Get-Med008EvidenceGateFailures
+        # directly, plus Build-ReviewPacket's -TaskSpecificEvidenceGateEnabled
+        # switch, to prove the gate activates ONLY for a resolved MED-008
+        # task and never merely because a reports/ directory, stale report,
+        # or packet text happens to mention MED-008.
+        # ---------------------------------------------------------------
+
+        # 23 (Scenario F): unknown/generic branch, no tasks/current/task.md,
+        # no explicit -TaskId -> generic fallback, gate disabled.
+        & git -C $tempRepo checkout -q -b "chore/unrelated-cleanup" *>$null
+        $genericContext = Resolve-TaskContext -RepoRoot $tempRepo -ExplicitTaskId $null
+        if ($null -ne $genericContext.ResolvedTaskId) {
+            $failures.Add("Scenario 23 (F): an unrecognized branch with no task.md and no explicit -TaskId resolved to a non-null task ID ('$($genericContext.ResolvedTaskId)').")
+        }
+        if ($genericContext.DetectionSource -ne "generic-fallback") {
+            $failures.Add("Scenario 23 (F): expected detection source 'generic-fallback', got '$($genericContext.DetectionSource)'.")
+        }
+        if ($genericContext.GateEnabled) {
+            $failures.Add("Scenario 23 (F): the MED-008 evidence gate was incorrectly enabled for an unknown/generic task.")
+        }
+
+        # 24 (Scenario A): a MED-009 branch (prefix match) with NO MED-008
+        # evidence reports present must resolve via branch-name-prefix and
+        # must not fail to build a packet.
+        & git -C $tempRepo checkout -q -b "feature/med-009-some-other-task" *>$null
+        $med009Context = Resolve-TaskContext -RepoRoot $tempRepo -ExplicitTaskId $null
+        if ($med009Context.ResolvedTaskId -ne "MED-009") {
+            $failures.Add("Scenario 24 (A): branch feature/med-009-... did not resolve to task ID MED-009 (got '$($med009Context.ResolvedTaskId)').")
+        }
+        if ($med009Context.DetectionSource -ne "branch-name-prefix") {
+            $failures.Add("Scenario 24 (A): expected detection source 'branch-name-prefix', got '$($med009Context.DetectionSource)'.")
+        }
+        if ($med009Context.GateEnabled) {
+            $failures.Add("Scenario 24 (A): the MED-008 evidence gate was incorrectly enabled for a MED-009 branch.")
+        }
+        $med009Threw = $false
+        $med009Packet = $null
+        try {
+            $med009Packet = Build-ReviewPacket -RepoRoot $tempRepo -ProtectedBranches @("main") -TaskSpecificEvidenceGateEnabled $med009Context.GateEnabled
+        } catch {
+            $med009Threw = $true
+        }
+        if ($med009Threw -or -not $med009Packet) {
+            $failures.Add("Scenario 24 (A): building a packet for a MED-009 branch with no MED-008 reports unexpectedly failed.")
+        }
+
+        # 25 (Scenario B): the same MED-009 branch, but with STALE MED-008
+        # evidence present under reports/ - must still not be required,
+        # checked for freshness, or block packet construction, and must not
+        # be embedded.
+        $med008EvidenceRelDir = "reports\feature-med-008-internal-test-environment-e2e-stabilization"
+        New-Item -ItemType Directory -Path (Join-Path $tempRepo $med008EvidenceRelDir) -Force | Out-Null
+        $staleSummary = @'
+## Machine-readable summary
+
+```
+evidence_type: smoke
+git_commit: 0000000000000000000000000000000000000000
+overall_result: PASS
+steps_total: 1
+steps_passed: 1
+steps_failed: 0
+```
+'@
+        Set-Content -Path (Join-Path $tempRepo "$med008EvidenceRelDir\smoke-validation.md") -Value $staleSummary -NoNewline
+        $med009StaleThrew = $false
+        $med009StalePacket = $null
+        try {
+            $med009StalePacket = Build-ReviewPacket -RepoRoot $tempRepo -ProtectedBranches @("main") -TaskSpecificEvidenceGateEnabled $false
+        } catch {
+            $med009StaleThrew = $true
+        }
+        if ($med009StaleThrew -or -not $med009StalePacket) {
+            $failures.Add("Scenario 25 (B): stale MED-008 evidence present on a MED-009 branch incorrectly blocked/threw during packet construction.")
+        }
+        if (@($med009StalePacket.EmbeddedEvidence | Where-Object { $_.Path -like "*smoke-validation.md*" }).Count -gt 0) {
+            $failures.Add("Scenario 25 (B): stale MED-008 evidence was incorrectly embedded even though the task-specific gate is disabled.")
+        }
+
+        # 26 (Scenario C): explicit -TaskId MED-008 with reports missing ->
+        # gate must fail (non-empty failures) before Codex would ever be
+        # invoked.
+        Remove-Item -Recurse -Force (Join-Path $tempRepo $med008EvidenceRelDir) -ErrorAction SilentlyContinue
+        $explicitMed008Context = Resolve-TaskContext -RepoRoot $tempRepo -ExplicitTaskId "MED-008"
+        if (-not $explicitMed008Context.GateEnabled -or $explicitMed008Context.DetectionSource -ne "explicit-parameter") {
+            $failures.Add("Scenario 26 (C): explicit -TaskId MED-008 did not resolve with the gate enabled via 'explicit-parameter' (got source '$($explicitMed008Context.DetectionSource)', enabled=$($explicitMed008Context.GateEnabled)).")
+        }
+        $missingReportsHead = ((& git -C $tempRepo rev-parse HEAD) | Out-String).Trim()
+        $missingFailures = Get-Med008EvidenceGateFailures -RepoRoot $tempRepo -EffectiveTargetCommit $missingReportsHead
+        if ($missingFailures.Count -eq 0) {
+            $failures.Add("Scenario 26 (C): Get-Med008EvidenceGateFailures reported no failures even though all 5 MED-008 reports are missing.")
+        }
+
+        # 27 (Scenario D): explicit -TaskId MED-008 with all 5 reports fresh
+        # (PASS, matching commit) -> gate PASS (no failures).
+        New-Item -ItemType Directory -Path (Join-Path $tempRepo $med008EvidenceRelDir) -Force | Out-Null
+        $freshTargetCommit = $missingReportsHead
+        $freshFiles = @("smoke-validation.md", "playwright-validation.md", "backup-restore-validation.md", "runtime-validation.md", "acceptance-summary.md")
+        foreach ($freshFile in $freshFiles) {
+            $freshSummaryTemplate = @'
+## Machine-readable summary
+
+```
+evidence_type: fresh
+git_commit: GIT_COMMIT_PLACEHOLDER
+overall_result: PASS
+task_id: MED-008
+```
+'@
+            $freshSummary = $freshSummaryTemplate.Replace("GIT_COMMIT_PLACEHOLDER", $freshTargetCommit)
+            Set-Content -Path (Join-Path $tempRepo "$med008EvidenceRelDir\$freshFile") -Value $freshSummary -NoNewline
+        }
+        $freshFailures = Get-Med008EvidenceGateFailures -RepoRoot $tempRepo -EffectiveTargetCommit $freshTargetCommit
+        if ($freshFailures.Count -ne 0) {
+            $failures.Add("Scenario 27 (D): Get-Med008EvidenceGateFailures reported failures for all-fresh, all-PASS, commit-matched MED-008 reports: $($freshFailures -join '; ')")
+        }
+
+        # 28 (Scenario E): an explicit -TaskId that conflicts with
+        # tasks/current/task.md's own Task ID must fail safely (throw)
+        # rather than silently picking one of the two.
+        New-Item -ItemType Directory -Path (Join-Path $tempRepo "tasks\current") -Force | Out-Null
+        $conflictTaskMd = @'
+# Some task
+
+## 1. Task ID
+
+MED-008
+
+## 2. Title
+
+Some task
+'@
+        Set-Content -Path (Join-Path $tempRepo "tasks\current\task.md") -Value $conflictTaskMd -NoNewline
+        $conflictThrew = $false
+        try {
+            Resolve-TaskContext -RepoRoot $tempRepo -ExplicitTaskId "MED-009" | Out-Null
+        } catch {
+            $conflictThrew = $true
+        }
+        if (-not $conflictThrew) {
+            $failures.Add("Scenario 28 (E): conflicting explicit -TaskId 'MED-009' vs tasks/current/task.md's 'MED-008' did not fail safely.")
+        }
+        $taskMdContext = Resolve-TaskContext -RepoRoot $tempRepo -ExplicitTaskId $null
+        if ($taskMdContext.ResolvedTaskId -ne "MED-008" -or $taskMdContext.DetectionSource -ne "tasks/current/task.md") {
+            $failures.Add("Scenario 28 (E): with no explicit -TaskId, tasks/current/task.md's Task ID (MED-008) was not honored as the resolution source (got '$($taskMdContext.ResolvedTaskId)' via '$($taskMdContext.DetectionSource)').")
+        }
     } finally {
         Remove-Item -Recurse -Force $tempRepo -ErrorAction SilentlyContinue
     }
@@ -1456,7 +1730,7 @@ if ($ValidateDiffCollection) {
         exit 1
     }
 
-    Write-Host "Diff-collection validation PASSED (22 scenarios, disposable repo at $tempRepo, now removed)."
+    Write-Host "Diff-collection validation PASSED (28 scenarios, disposable repo at $tempRepo, now removed)."
     exit 0
 }
 
@@ -1592,9 +1866,22 @@ if (-not (Test-CommandAvailable "codex")) {
 Set-Location $root
 
 $config = Get-WorkflowConfig
+
+$taskContext = Resolve-TaskContext -RepoRoot $root -ExplicitTaskId $TaskId
+$resolvedTaskId = $taskContext.ResolvedTaskId
+$taskDetectionSource = $taskContext.DetectionSource
+$taskSpecificEvidenceGateEnabled = $taskContext.GateEnabled
+$requiredTaskSpecificReportCount = if ($taskSpecificEvidenceGateEnabled) { 5 } else { 0 }
+
+Write-Host "resolved_task_id: $(if ($resolvedTaskId) { $resolvedTaskId } else { '(none)' })"
+Write-Host "task_detection_source: $taskDetectionSource"
+Write-Host "task_specific_evidence_gate: $(if ($taskSpecificEvidenceGateEnabled) { 'enabled' } else { 'disabled' })"
+Write-Host "task_specific_evidence_required_report_count: $requiredTaskSpecificReportCount"
+
 $packet = Build-ReviewPacket -RepoRoot $root -ProtectedBranches $config.protectedBranches `
     -Incremental:$Incremental -BaselineCommit $BaselineCommit -ToCommit $ToCommit `
-    -ExcludeContextManifest:$ExcludeContextManifest -IncludeVerboseEvidence:$IncludeVerboseEvidence
+    -ExcludeContextManifest:$ExcludeContextManifest -IncludeVerboseEvidence:$IncludeVerboseEvidence `
+    -TaskSpecificEvidenceGateEnabled $taskSpecificEvidenceGateEnabled
 
 if ($packet.Mode -eq "nothing-to-review") {
     Write-Host $packet.NothingToReviewReason
@@ -1860,45 +2147,23 @@ if ($DryRun) {
 # actually passed). A REAL Codex invocation refuses to start at all - not
 # merely a Tier-1 "NOT AVAILABLE" placeholder section - unless every one
 # of these five reports exists, has overall_result: PASS, and embeds the
-# exact commit under review. This intentionally duplicates part of the
-# Get-CompactEvidence embedding above (which already throws on a stale/
-# failing report if the file DOES exist) with an explicit existence
-# check up front, so a MISSING report produces a clear, named pre-flight
-# error instead of only showing up as an easy-to-miss "Omitted" line.
+# exact commit under review.
+#
+# Scoped to $taskSpecificEvidenceGateEnabled (see Resolve-TaskContext above):
+# only runs when the resolved task ID is exactly MED-008. Any other resolved
+# task - including one with stale/missing MED-008 reports still sitting in
+# reports/ from a prior cycle - is never blocked or required to produce
+# this evidence.
 # ---------------------------------------------------------------------------
-$med008RequiredReports = @(
-    "reports\feature-med-008-internal-test-environment-e2e-stabilization\smoke-validation.md",
-    "reports\feature-med-008-internal-test-environment-e2e-stabilization\playwright-validation.md",
-    "reports\feature-med-008-internal-test-environment-e2e-stabilization\backup-restore-validation.md",
-    "reports\feature-med-008-internal-test-environment-e2e-stabilization\runtime-validation.md",
-    "reports\feature-med-008-internal-test-environment-e2e-stabilization\acceptance-summary.md"
-)
-$med008MissingOrStale = [System.Collections.Generic.List[string]]::new()
-$effectiveTargetCommit = $packet.EffectiveTargetCommit
-foreach ($relReportPath in $med008RequiredReports) {
-    $fullReportPath = Join-Path $root $relReportPath
-    if (-not (Test-Path $fullReportPath)) {
-        $med008MissingOrStale.Add("$relReportPath does not exist - generate it first (see docs/internal-testing.md).")
-        continue
-    }
-    $reportContent = Get-Content -Raw -Encoding utf8 -Path $fullReportPath
-    $reportFields = Get-MachineReadableSummaryBlock -RawContent $reportContent
-    if ($null -eq $reportFields) {
-        $med008MissingOrStale.Add("$relReportPath has no '## Machine-readable summary' block.")
-        continue
-    }
-    if ($reportFields["overall_result"] -ne "PASS") {
-        $med008MissingOrStale.Add("$relReportPath has overall_result '$($reportFields['overall_result'])', not PASS.")
-        continue
-    }
-    if ($reportFields.ContainsKey("git_commit") -and $reportFields["git_commit"] -ne $effectiveTargetCommit) {
-        $med008MissingOrStale.Add("$relReportPath is stale: git_commit '$($reportFields['git_commit'])' does not match the current review target '$effectiveTargetCommit'.")
-    }
+$med008MissingOrStale = if ($taskSpecificEvidenceGateEnabled) {
+    Get-Med008EvidenceGateFailures -RepoRoot $root -EffectiveTargetCommit $packet.EffectiveTargetCommit
+} else {
+    @()
 }
 if ($med008MissingOrStale.Count -gt 0) {
     Write-Host "Refusing to invoke Codex: MED-008 acceptance evidence is incomplete or stale:" -ForegroundColor Red
     foreach ($reason in $med008MissingOrStale) { Write-Host "  - $reason" -ForegroundColor Red }
-    Write-Host "Generate fresh evidence against the current HEAD ($effectiveTargetCommit) before running the official review." -ForegroundColor Red
+    Write-Host "Generate fresh evidence against the current HEAD ($($packet.EffectiveTargetCommit)) before running the official review." -ForegroundColor Red
     exit 1
 }
 
