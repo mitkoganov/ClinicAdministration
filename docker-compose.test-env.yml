@@ -1,0 +1,127 @@
+# MED-008: internal test environment overlay. Never used alone - always
+# combined with the base docker-compose.yml, with the `worker` profile
+# explicitly activated (the notification worker is always-on in this
+# environment - see the `worker` service below):
+#
+#   docker compose -f docker-compose.yml -f docker-compose.test-env.yml --profile worker up --build
+#
+# To also run the one-shot, opt-in seed step in the same invocation, add
+# `--profile seed` and run it separately (it is a one-shot job, not a
+# long-running service - see docs/internal-testing.md):
+#
+#   docker compose -f docker-compose.yml -f docker-compose.test-env.yml --profile seed run --rm seed
+#
+# This does NOT change the plain `docker compose up` developer workflow
+# (that command alone never reads this file). It adds: a distinct,
+# named, persistent Postgres volume (never the developer's own
+# `postgres-data`); a one-shot migration-runner service that gates
+# backend/worker startup; an opt-in seed profile; makes the notification
+# worker always-on (not opt-in) with a healthcheck; adds a frontend
+# healthcheck; and points backend/worker/frontend at `environment=test`
+# configuration (see docs/internal-testing.md).
+#
+# See tasks/current/task.md "Environment topology" / "Docker Compose
+# design" / "Startup orchestration" for the full design rationale.
+
+services:
+  # A SEPARATE named volume from the developer's own `postgres` service
+  # (see the top-level `volumes:` section below) - a tester's data must
+  # never collide with, or be silently reset by, a developer's local
+  # `docker compose up`.
+  postgres:
+    volumes:
+      - postgres-test-env-data:/var/lib/postgresql/data
+
+  # One-shot: runs `alembic upgrade head` to completion and exits. Never
+  # runs `alembic downgrade`. backend/worker below depend on this
+  # service's SUCCESSFUL completion (`condition:
+  # service_completed_successfully`), never merely on Postgres health -
+  # this is the fix for "backend/worker starting against an unmigrated
+  # schema" (see tasks/current/task.md "Migration runner").
+  migration-runner:
+    build:
+      context: ./backend
+    restart: "no"
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+    environment:
+      ENVIRONMENT: test
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-clinic}:${POSTGRES_PASSWORD:-clinic}@postgres:5432/${POSTGRES_DB:-clinic_admin}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - clinic-net
+
+  # Explicit, opt-in only (`docker compose --profile seed run --rm
+  # seed`) - never runs on a normal `up`, never a public API endpoint
+  # (see tasks/current/task.md "API/seed safety"). Idempotent - safe to
+  # invoke repeatedly (see app.seed).
+  seed:
+    build:
+      context: ./backend
+    restart: "no"
+    profiles: ["seed"]
+    command: ["python", "-m", "app.seed"]
+    environment:
+      ENVIRONMENT: test
+      SEED_ENABLED: "true"
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-clinic}:${POSTGRES_PASSWORD:-clinic}@postgres:5432/${POSTGRES_DB:-clinic_admin}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      NOTIFICATION_DESTINATION_ENCRYPTION_KEY: ${NOTIFICATION_DESTINATION_ENCRYPTION_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+      PATIENT_IDENTIFIER_ENCRYPTION_KEY: ${PATIENT_IDENTIFIER_ENCRYPTION_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+      PATIENT_IDENTIFIER_LOOKUP_HMAC_KEY: ${PATIENT_IDENTIFIER_LOOKUP_HMAC_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+      NOTIFICATION_DESTINATION_LOOKUP_HMAC_KEY: ${NOTIFICATION_DESTINATION_LOOKUP_HMAC_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+    depends_on:
+      migration-runner:
+        condition: service_completed_successfully
+    networks:
+      - clinic-net
+
+  backend:
+    environment:
+      ENVIRONMENT: test
+      SESSION_COOKIE_SECURE: "false"
+      APP_VERSION: ${APP_VERSION:-internal-test}
+      NOTIFICATION_DESTINATION_ENCRYPTION_KEY: ${NOTIFICATION_DESTINATION_ENCRYPTION_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+      PATIENT_IDENTIFIER_ENCRYPTION_KEY: ${PATIENT_IDENTIFIER_ENCRYPTION_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+      PATIENT_IDENTIFIER_LOOKUP_HMAC_KEY: ${PATIENT_IDENTIFIER_LOOKUP_HMAC_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+      NOTIFICATION_DESTINATION_LOOKUP_HMAC_KEY: ${NOTIFICATION_DESTINATION_LOOKUP_HMAC_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+    depends_on:
+      migration-runner:
+        condition: service_completed_successfully
+
+  # The base file's `worker` service is gated behind `profiles:
+  # ["worker"]` - Compose merges `profiles` lists as a UNION across
+  # files, so an overlay cannot clear it back to "always on" by
+  # overriding with an empty list. Instead, the startup command below
+  # explicitly activates that profile (`--profile worker`) - a usable
+  # internal test environment needs reminders/notifications to actually
+  # process, so this is never optional here (see docs/internal-testing.md
+  # for the exact one-command startup invocation).
+  worker:
+    environment:
+      ENVIRONMENT: test
+      NOTIFICATION_DESTINATION_ENCRYPTION_KEY: ${NOTIFICATION_DESTINATION_ENCRYPTION_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+    depends_on:
+      migration-runner:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.worker_health"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  frontend:
+    environment:
+      NEXT_PUBLIC_ENVIRONMENT_NAME: test
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  postgres-test-env-data:
