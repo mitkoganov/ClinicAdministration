@@ -92,6 +92,15 @@ login is silently never sent on the next request. Always use
 accounts.ts`'s `BACKEND_URL`; never override only one of the two to
 `127.0.0.1`.
 
+**Seed reports `reconciled` instead of `already_seeded`** — not a
+failure. It means at least one managed entity (a tenant, account,
+membership, room, service type, schedule, reminder rule, patient, or
+appointment) was missing and has just been recreated — e.g. after a
+manual `DELETE` in `psql`, or an interrupted prior seed run. Nothing
+that already existed was touched (see `backend/app/seed.py`'s own
+reconciliation contract). Re-run the seed again to confirm it now
+reports `already_seeded`.
+
 **Database persistence** — the `postgres` service in this overlay uses
 the named volume `postgres-test-env-data` (see `docker-compose.test-env.yml`),
 never the plain developer `postgres-data` volume. `docker compose ...
@@ -104,6 +113,14 @@ directly — use the seed/reset/restore tooling for mutations):
 ```
 docker compose --env-file .env.test-environment -f docker-compose.yml -f docker-compose.test-env.yml exec postgres psql -U clinic -d clinic_admin
 ```
+
+If you DO need to remove a specific row directly (e.g. to reproduce a
+partial-seed-state bug report), a plain rerun of the seed afterward is
+the correct recovery step — it reconciles exactly what you removed
+without a destructive reset, as long as you did not also break a
+foreign-key relationship the seed itself does not repair (e.g. deleting
+a `tenants` row directly, instead of letting the seed's own natural-key
+checks decide what to recreate).
 
 ## Backup / restore / reset
 

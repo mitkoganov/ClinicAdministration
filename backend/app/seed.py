@@ -1,19 +1,41 @@
-"""MED-008: `python -m app.seed` - deterministic, idempotent, environment-
-gated synthetic data for the internal test environment. Never a public
-API endpoint (see tasks/current/task.md "API/seed safety"). Refuses
-outright unless `settings.environment in ("development", "test")` AND
+"""MED-008: `python -m app.seed` - deterministic, environment-gated
+synthetic data for the internal test environment. Never a public API
+endpoint (see tasks/current/task.md "API/seed safety"). Refuses outright
+unless `settings.environment in ("development", "test")` AND
 `settings.seed_enabled` is `True` - both checked, fail-closed, mirroring
 `Settings._validate_seed_enabled`'s own construction-time policy (this is
 a second, defense-in-depth check at the point of use, since a caller
 could in principle construct a `Settings` instance that already passed
 validation and then invoke this module directly).
 
-Idempotency: identified by a fixed, deterministic `Tenant.slug` for the
-primary/isolation tenants. If a tenant with that slug already exists,
-this entire seed run is a no-op for that tenant - synthetic data is
-never duplicated, and no already-existing (possibly manually-edited) test
-record is overwritten. Everything happens inside ONE transaction, so a
-failure partway through leaves no partial synthetic data behind.
+Reconciliation, not a single global marker (Codex repair finding,
+MED-008 repair cycle): the presence of the primary tenant alone used to
+be treated as proof the entire dataset existed, so a partially-missing
+environment (e.g. the isolation tenant deleted, or one role account
+missing) could never be healed by rerunning this command. Every managed
+entity - both tenants, all six accounts/memberships, the supporting
+scheduling records, and the seeded patients/appointments - is now
+checked and created independently, by a stable natural key (slug/email/
+code/day-of-week), never a count-based or single-marker heuristic. A
+result of `already_seeded` now means every one of those entities was
+individually confirmed present, not merely that the primary tenant row
+exists.
+
+Never destructive, never touches an operator-created record: every
+`_ensure_*` helper only ever looks for its OWN fixed natural key and
+creates it if (and only if) missing - it never deletes, overwrites, or
+resets an existing row's fields (including an existing account's
+password - see `_ensure_account`). The tenant/account/membership/room/
+schedule/reminder-rule bootstrap is flush-only (never a database commit
+of its own) and rolls back as one unit if anything fails before the
+first patient is reconciled. Patient/appointment reconciliation goes
+through `PatientService`/`AppointmentService`, which already commit
+incrementally as soon as they run (a pre-existing service-layer
+behavior this repair does not change) - a failure partway through THAT
+portion can leave earlier patients/appointments committed even though
+later ones never ran; `_ensure_patient`/`_ensure_appointment`'s natural-
+key checks make a subsequent rerun repair exactly what is still missing,
+rather than requiring every entity to be transactionally atomic.
 
 No real PII: every value uses the reserved `example.test`/synthetic-
 identifier convention documented in tasks/current/task.md "Synthetic seed
@@ -153,36 +175,406 @@ def _make_account(db: Session, *, email: str, display_name: str, password: str) 
     return account
 
 
-def _membership(
-    db: Session, tenant: Tenant, user_id: uuid.UUID, role: MembershipRole
-) -> TenantMembership:
+# --- Per-entity reconciliation helpers ---------------------------------
+#
+# Each `_ensure_*` below is a pure get-or-create keyed on a stable natural
+# key (slug/email/code/day-of-week) - never a count, never a single
+# "is the parent present" marker. Each returns `(row, created: bool)` so
+# callers can accumulate per-category counts for the seed summary and
+# determine the overall `seeded`/`reconciled`/`already_seeded` status.
+# None of these ever mutates a field on an already-existing row (in
+# particular, an existing account's password is never reset here - see
+# "Password reconciliation policy" in tasks/current/task.md).
+
+
+def _get_tenant_by_slug(db: Session, slug: str) -> Tenant | None:
+    return db.query(Tenant).filter(Tenant.slug == slug).one_or_none()
+
+
+def _ensure_tenant(db: Session, *, name: str, slug: str) -> tuple[Tenant, bool]:
+    existing = _get_tenant_by_slug(db, slug)
+    if existing is not None:
+        return existing, False
+    tenant = Tenant(name=name, slug=slug, status=TenantStatus.ACTIVE)
+    db.add(tenant)
+    db.flush()
+    return tenant, True
+
+
+def _get_account_by_email(db: Session, email: str) -> UserAccount | None:
+    return db.query(UserAccount).filter(UserAccount.normalized_email == email).one_or_none()
+
+
+def _ensure_account(
+    db: Session, *, email: str, display_name: str, password: str | None
+) -> tuple[UserAccount, bool]:
+    existing = _get_account_by_email(db, email)
+    if existing is not None:
+        return existing, False
+    if password is None:
+        # Only reachable if the up-front "is any required account
+        # missing" scan (see `_accounts_incomplete`) disagreed with this
+        # per-account check - a defensive guard, not an expected path.
+        raise SeedRefusedError(
+            f"Internal seed error: account {email} is missing but no password was loaded for it."
+        )
+    account = _make_account(db, email=email, display_name=display_name, password=password)
+    return account, True
+
+
+def _get_membership(
+    db: Session, tenant_id: uuid.UUID, user_id: uuid.UUID
+) -> TenantMembership | None:
+    return (
+        db.query(TenantMembership)
+        .filter(TenantMembership.tenant_id == tenant_id, TenantMembership.user_id == user_id)
+        .one_or_none()
+    )
+
+
+def _ensure_membership(
+    db: Session, tenant_id: uuid.UUID, user_id: uuid.UUID, role: MembershipRole
+) -> tuple[TenantMembership, bool]:
+    existing = _get_membership(db, tenant_id, user_id)
+    if existing is not None:
+        return existing, False
     membership = TenantMembership(
-        tenant_id=tenant.id, user_id=user_id, role=role, status=MembershipStatus.ACTIVE
+        tenant_id=tenant_id, user_id=user_id, role=role, status=MembershipStatus.ACTIVE
     )
     db.add(membership)
     db.flush()
-    return membership
+    return membership, True
 
 
-def _seed_primary_tenant(db: Session, passwords: dict[str, str]) -> dict[str, Any]:
-    tenant = Tenant(
-        name="Internal Test Clinic",
-        slug=PRIMARY_TENANT_SLUG,
-        status=TenantStatus.ACTIVE,
+def _ensure_room(
+    db: Session, tenant_id: uuid.UUID, *, name: str, code: str, description: str
+) -> tuple[ClinicRoom, bool]:
+    existing = (
+        db.query(ClinicRoom)
+        .filter(ClinicRoom.tenant_id == tenant_id, ClinicRoom.code == code)
+        .one_or_none()
     )
-    db.add(tenant)
+    if existing is not None:
+        return existing, False
+    room = ClinicRoom(
+        tenant_id=tenant_id,
+        name=name,
+        code=code,
+        description=description,
+        status=ClinicRoomStatus.ACTIVE,
+    )
+    db.add(room)
     db.flush()
+    return room, True
+
+
+def _ensure_service_type(
+    db: Session,
+    tenant_id: uuid.UUID,
+    *,
+    name: str,
+    code: str,
+    description: str,
+    duration_minutes: int,
+) -> tuple[AppointmentServiceType, bool]:
+    existing = (
+        db.query(AppointmentServiceType)
+        .filter(AppointmentServiceType.tenant_id == tenant_id, AppointmentServiceType.code == code)
+        .one_or_none()
+    )
+    if existing is not None:
+        return existing, False
+    service_type = AppointmentServiceType(
+        tenant_id=tenant_id,
+        name=name,
+        code=code,
+        description=description,
+        default_duration_minutes=duration_minutes,
+        buffer_before_minutes=0,
+        buffer_after_minutes=0,
+        status=ServiceTypeStatus.ACTIVE,
+    )
+    db.add(service_type)
+    db.flush()
+    return service_type, True
+
+
+def _ensure_provider_schedules(
+    db: Session, tenant_id: uuid.UUID, provider_user_id: uuid.UUID, room_id: uuid.UUID
+) -> int:
+    """Natural key per row is (tenant_id, provider_user_id, day_of_week) -
+    each of the 7 weekday rows is reconciled independently, so a single
+    deleted day is repaired without recreating the other six."""
+    created = 0
+    for day_of_week in range(7):
+        existing = (
+            db.query(ProviderSchedule)
+            .filter(
+                ProviderSchedule.tenant_id == tenant_id,
+                ProviderSchedule.provider_user_id == provider_user_id,
+                ProviderSchedule.day_of_week == day_of_week,
+            )
+            .one_or_none()
+        )
+        if existing is not None:
+            continue
+        db.add(
+            ProviderSchedule(
+                tenant_id=tenant_id,
+                provider_user_id=provider_user_id,
+                day_of_week=day_of_week,
+                start_time=time(0, 0),
+                end_time=time(23, 59),
+                effective_from=date(2020, 1, 1),
+                effective_until=None,
+                room_id=room_id,
+                status=ProviderScheduleStatus.ACTIVE,
+            )
+        )
+        created += 1
+    if created:
+        db.flush()
+    return created
+
+
+def _ensure_reminder_rule(
+    db: Session,
+    tenant_id: uuid.UUID,
+    *,
+    channel: str,
+    offset_minutes: int,
+    event_type: str,
+    created_by_user_id: uuid.UUID,
+) -> tuple[AppointmentReminderRule, bool]:
+    existing = (
+        db.query(AppointmentReminderRule)
+        .filter(
+            AppointmentReminderRule.tenant_id == tenant_id,
+            AppointmentReminderRule.event_type == event_type,
+        )
+        .one_or_none()
+    )
+    if existing is not None:
+        return existing, False
+    rule = AppointmentReminderRule(
+        tenant_id=tenant_id,
+        channel=channel,
+        offset_minutes=offset_minutes,
+        enabled=True,
+        event_type=event_type,
+        priority=0,
+        created_by_user_id=created_by_user_id,
+    )
+    db.add(rule)
+    db.flush()
+    return rule, True
+
+
+def _find_patient_by_email(
+    patient_service: PatientService, context: TenantContext, email: str
+) -> Any | None:
+    items, _total = patient_service.search(
+        context,
+        query=None,
+        patient_number=None,
+        phone=None,
+        email=email,
+        date_of_birth=None,
+        status=None,
+        limit=1,
+        offset=0,
+    )
+    return items[0] if items else None
+
+
+def _ensure_patient(
+    patient_service: PatientService,
+    comm_pref_service: PatientCommunicationPreferenceService,
+    context: TenantContext,
+    *,
+    first: str,
+    last: str,
+    suffix: str,
+    email: str,
+    date_of_birth: date,
+    notes: str,
+) -> tuple[Any, bool]:
+    """Natural key is the fixed seeded email address - never a count.
+    Never touches an existing patient's fields (a manually-edited or
+    operator-created record with a DIFFERENT email is never matched by
+    this lookup, so it is never at risk from reconciliation)."""
+    existing = _find_patient_by_email(patient_service, context, email)
+    if existing is not None:
+        return existing, False
+    patient = patient_service.create(
+        context,
+        first_name=first,
+        last_name=last,
+        middle_name=None,
+        preferred_name=None,
+        date_of_birth=date_of_birth,
+        administrative_sex=None,
+        primary_phone=f"+000000{suffix}",
+        email=email,
+        secondary_phone=None,
+        address_line1=None,
+        address_line2=None,
+        city=None,
+        postal_code=None,
+        country_code=None,
+        notes=notes,
+        duplicate_override=False,
+        override_reason=None,
+    )
+    comm_pref_service.get_or_create(context, patient.id)
+    return patient, True
+
+
+def _ensure_appointment(
+    appointment_service: AppointmentService,
+    patient_service: PatientService,
+    db: Session,
+    context: TenantContext,
+    *,
+    patient_id: uuid.UUID,
+    provider_user_id: uuid.UUID,
+    room_id: uuid.UUID,
+    service_type_id: uuid.UUID,
+    minutes_ahead: int,
+    notes: str,
+    transition: str,
+) -> tuple[Any, bool]:
+    """Natural key is "does this patient already have an appointment" -
+    each seeded patient has exactly one, so this is unambiguous and never
+    duplicates. `transition` selects the lifecycle state to drive the
+    fresh appointment to (mirrors the exact backdating precedent
+    `tests/integration/test_notification_lifecycle_invalidation_scope.py
+    ::_backdate_appointment_start` already establishes for
+    completed/no_show, since `create()` itself refuses a past
+    `starts_at`)."""
+    existing_appts, _total = patient_service.list_appointments(
+        context, patient_id, limit=1, offset=0
+    )
+    if existing_appts:
+        return existing_appts[0], False
+
+    now = datetime.now(UTC)
+    starts_at = now + timedelta(minutes=minutes_ahead)
+    ends_at = starts_at + timedelta(minutes=30)
+    appointment = appointment_service.create(
+        context,
+        provider_user_id=provider_user_id,
+        room_id=room_id,
+        service_type_id=service_type_id,
+        starts_at=starts_at,
+        ends_at=ends_at,
+        patient_display_name=None,
+        patient_phone=None,
+        patient_email=None,
+        notes=notes,
+        patient_id=patient_id,
+    )
+
+    if transition == "confirmed":
+        appointment = appointment_service.confirm(context, appointment.id, 1)
+    elif transition == "cancelled":
+        appointment = appointment_service.cancel(
+            context, appointment.id, 1, reason="Synthetic internal-test cancellation."
+        )
+    elif transition == "completed":
+        db.execute(
+            update(Appointment)
+            .where(Appointment.id == appointment.id)
+            .values(
+                starts_at=now - timedelta(hours=2), ends_at=now - timedelta(hours=1, minutes=30)
+            )
+        )
+        appointment = appointment_service.complete(context, appointment.id, 1)
+    elif transition == "no_show":
+        db.execute(
+            update(Appointment)
+            .where(Appointment.id == appointment.id)
+            .values(
+                starts_at=now - timedelta(hours=3), ends_at=now - timedelta(hours=2, minutes=30)
+            )
+        )
+        appointment = appointment_service.no_show(context, appointment.id, 1)
+    # transition == "scheduled": no further transition - stays SCHEDULED.
+
+    return appointment, True
+
+
+# (first, last, suffix, email, minutes_ahead, transition, notes) for each
+# of the five primary-tenant patients - the fixed natural keys reconciled
+# independently by `_ensure_patient`/`_ensure_appointment` above.
+_PRIMARY_PATIENT_SPECS: list[tuple[str, str, str, str, int, str, str]] = [
+    (
+        "Ana",
+        "Testova",
+        "0001",
+        "ana.testova@patients.example.test",
+        60 * 24 * 3,
+        "scheduled",
+        "Synthetic internal-test appointment.",
+    ),
+    (
+        "Boyan",
+        "Sample",
+        "0002",
+        "boyan.sample@patients.example.test",
+        60 * 24 * 5,
+        "confirmed",
+        "Synthetic internal-test appointment.",
+    ),
+    (
+        "Vesela",
+        "Fixture",
+        "0003",
+        "vesela.fixture@patients.example.test",
+        60 * 24 * 7,
+        "cancelled",
+        "Synthetic internal-test appointment.",
+    ),
+    (
+        "Georgi",
+        "Synthetic",
+        "0004",
+        "georgi.synthetic@patients.example.test",
+        60,
+        "completed",
+        "Synthetic internal-test appointment.",
+    ),
+    (
+        "Dara",
+        "Placeholder",
+        "0005",
+        "dara.placeholder@patients.example.test",
+        90,
+        "no_show",
+        "Synthetic internal-test appointment.",
+    ),
+]
+
+
+def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> dict[str, Any]:
+    tenant, tenant_created = _ensure_tenant(
+        db, name="Internal Test Clinic", slug=PRIMARY_TENANT_SLUG
+    )
 
     accounts: dict[str, UserAccount] = {}
+    accounts_created = 0
+    memberships_created = 0
     for role, local_part, display_name, env_var in _ROLE_ACCOUNTS:
-        password = passwords[env_var]
-        account = _make_account(
-            db,
-            email=f"{local_part}@internal-test.example.test",
-            display_name=display_name,
-            password=password,
+        email = f"{local_part}@internal-test.example.test"
+        password = passwords.get(env_var) if passwords else None
+        account, account_created = _ensure_account(
+            db, email=email, display_name=display_name, password=password
         )
-        _membership(db, tenant, account.id, role)
+        if account_created:
+            accounts_created += 1
+        _member, membership_created = _ensure_membership(db, tenant.id, account.id, role)
+        if membership_created:
+            memberships_created += 1
         accounts[role.value] = account
 
     owner = accounts[MembershipRole.OWNER.value]
@@ -195,149 +587,78 @@ def _seed_primary_tenant(db: Session, passwords: dict[str, str]) -> dict[str, An
         membership_status=MembershipStatus.ACTIVE,
     )
 
-    room = ClinicRoom(
-        tenant_id=tenant.id,
+    room, room_created = _ensure_room(
+        db,
+        tenant.id,
         name="Room 1",
         code="R1",
         description="Primary internal-test exam room (synthetic).",
-        status=ClinicRoomStatus.ACTIVE,
     )
-    db.add(room)
-    service_type = AppointmentServiceType(
-        tenant_id=tenant.id,
+    service_type, service_type_created = _ensure_service_type(
+        db,
+        tenant.id,
         name="General Checkup",
         code="GEN",
         description="Synthetic internal-test service type.",
-        default_duration_minutes=30,
-        buffer_before_minutes=0,
-        buffer_after_minutes=0,
-        status=ServiceTypeStatus.ACTIVE,
+        duration_minutes=30,
     )
-    db.add(service_type)
-    db.flush()
-
-    for day_of_week in range(7):
-        db.add(
-            ProviderSchedule(
-                tenant_id=tenant.id,
-                provider_user_id=owner.id,
-                day_of_week=day_of_week,
-                start_time=time(0, 0),
-                end_time=time(23, 59),
-                effective_from=date(2020, 1, 1),
-                effective_until=None,
-                room_id=room.id,
-                status=ProviderScheduleStatus.ACTIVE,
-            )
-        )
-    db.flush()
+    schedules_created = _ensure_provider_schedules(db, tenant.id, owner.id, room.id)
 
     # A reminder rule must exist BEFORE the first appointment is created,
     # since reminders are materialized at create/reschedule time (see
     # tasks/current/task.md "Reminder generation strategy").
-    db.add(
-        AppointmentReminderRule(
-            tenant_id=tenant.id,
-            channel="email",
-            offset_minutes=60,
-            enabled=True,
-            event_type="appointment.reminder_due",
-            priority=0,
-            created_by_user_id=owner.id,
-        )
+    _rule, reminder_rule_created = _ensure_reminder_rule(
+        db,
+        tenant.id,
+        channel="email",
+        offset_minutes=60,
+        event_type="appointment.reminder_due",
+        created_by_user_id=owner.id,
     )
-    db.flush()
 
     patient_service = PatientService(db)
+    comm_pref_service = PatientCommunicationPreferenceService(db)
     appointment_service = AppointmentService(db)
 
-    def _make_patient(first: str, last: str, suffix: str) -> uuid.UUID:
-        patient = patient_service.create(
+    patients_created = 0
+    appointments_created = 0
+    appt_ids: dict[str, str] = {}
+    for first, last, suffix, email, minutes_ahead, transition, notes in _PRIMARY_PATIENT_SPECS:
+        patient, patient_created = _ensure_patient(
+            patient_service,
+            comm_pref_service,
             owner_context,
-            first_name=first,
-            last_name=last,
-            middle_name=None,
-            preferred_name=None,
+            first=first,
+            last=last,
+            suffix=suffix,
+            email=email,
             date_of_birth=date(1990, 1, 1),
-            administrative_sex=None,
-            primary_phone=f"+000000{suffix}",
-            email=f"{first.lower()}.{last.lower()}@patients.example.test",
-            secondary_phone=None,
-            address_line1=None,
-            address_line2=None,
-            city=None,
-            postal_code=None,
-            country_code=None,
             notes="Synthetic internal-test patient - not a real person.",
-            duplicate_override=False,
-            override_reason=None,
         )
-        PatientCommunicationPreferenceService(db).get_or_create(owner_context, patient.id)
-        return patient.id
-
-    patient_scheduled_id = _make_patient("Ana", "Testova", "0001")
-    patient_confirmed_id = _make_patient("Boyan", "Sample", "0002")
-    patient_cancelled_id = _make_patient("Vesela", "Fixture", "0003")
-    patient_completed_id = _make_patient("Georgi", "Synthetic", "0004")
-    patient_noshow_id = _make_patient("Dara", "Placeholder", "0005")
-
-    now = datetime.now(UTC)
-
-    def _create_appointment(patient_id: uuid.UUID, minutes_ahead: int) -> Appointment:
-        starts_at = now + timedelta(minutes=minutes_ahead)
-        ends_at = starts_at + timedelta(minutes=30)
-        return appointment_service.create(
+        if patient_created:
+            patients_created += 1
+        appointment, appointment_created = _ensure_appointment(
+            appointment_service,
+            patient_service,
+            db,
             owner_context,
+            patient_id=patient.id,
             provider_user_id=owner.id,
             room_id=room.id,
             service_type_id=service_type.id,
-            starts_at=starts_at,
-            ends_at=ends_at,
-            patient_display_name=None,
-            patient_phone=None,
-            patient_email=None,
-            notes="Synthetic internal-test appointment.",
-            patient_id=patient_id,
+            minutes_ahead=minutes_ahead,
+            notes=notes,
+            transition=transition,
         )
-
-    scheduled_appt = _create_appointment(patient_scheduled_id, 60 * 24 * 3)  # 3 days ahead
-
-    confirmed_appt = _create_appointment(patient_confirmed_id, 60 * 24 * 5)
-    confirmed_appt = appointment_service.confirm(owner_context, confirmed_appt.id, 1)
-
-    cancelled_appt = _create_appointment(patient_cancelled_id, 60 * 24 * 7)
-    cancelled_appt = appointment_service.cancel(
-        owner_context, cancelled_appt.id, 1, reason="Synthetic internal-test cancellation."
-    )
-
-    # complete()/no_show() both require a NOT-in-the-future starts_at, but
-    # create() itself refuses a past starts_at (see "Cannot create an
-    # appointment in the past.") - so these are created in the near
-    # future, then their starts_at is backdated directly at the DB level
-    # BEFORE the transition, mirroring the exact precedent
-    # `tests/integration/test_notification_lifecycle_invalidation_scope.py
-    # ::_backdate_appointment_start` already establishes.
-    completed_appt = _create_appointment(patient_completed_id, 60)
-    db.execute(
-        update(Appointment)
-        .where(Appointment.id == completed_appt.id)
-        .values(starts_at=now - timedelta(hours=2), ends_at=now - timedelta(hours=1, minutes=30))
-    )
-    completed_appt = appointment_service.complete(owner_context, completed_appt.id, 1)
-
-    noshow_appt = _create_appointment(patient_noshow_id, 90)
-    db.execute(
-        update(Appointment)
-        .where(Appointment.id == noshow_appt.id)
-        .values(starts_at=now - timedelta(hours=3), ends_at=now - timedelta(hours=2, minutes=30))
-    )
-    noshow_appt = appointment_service.no_show(owner_context, noshow_appt.id, 1)
+        if appointment_created:
+            appointments_created += 1
+        appt_ids[transition] = str(appointment.id)
 
     # Materialize at least one real, captured notification example (see
-    # "Capture inspection workflow") - claims and dispatches the
-    # `appointment.created` row for the still-SCHEDULED appointment
-    # through the REAL claim/dispatch code path, never a hand-inserted
-    # NotificationMessage row.
+    # "Capture inspection workflow") - claims and dispatches whatever is
+    # pending for this tenant through the REAL claim/dispatch code path,
+    # never a hand-inserted NotificationMessage row. Harmless (returns
+    # zero claimed rows) when nothing new was created this run.
     outbox_repo = NotificationOutboxRepository(db)
     claimed = outbox_repo.claim_batch(batch_size=50, worker_id="seed")
     db.flush()
@@ -349,42 +670,61 @@ def _seed_primary_tenant(db: Session, passwords: dict[str, str]) -> dict[str, An
         dispatch.process_claimed_row(outbox_row)
         captured_count += 1
 
+    created_any = any(
+        [
+            tenant_created,
+            accounts_created > 0,
+            memberships_created > 0,
+            room_created,
+            service_type_created,
+            schedules_created > 0,
+            reminder_rule_created,
+            patients_created > 0,
+            appointments_created > 0,
+        ]
+    )
+
     return {
         "tenant_slug": PRIMARY_TENANT_SLUG,
         "tenant_id": str(tenant.id),
+        "tenant_created": tenant_created,
         "accounts": {role: acc.normalized_email for role, acc in accounts.items()},
-        "patients": 5,
+        "accounts_created": accounts_created,
+        "memberships_created": memberships_created,
+        "room_created": room_created,
+        "service_type_created": service_type_created,
+        "schedules_created": schedules_created,
+        "reminder_rule_created": reminder_rule_created,
+        "patients_created": patients_created,
+        "appointments_created": appointments_created,
         "appointments": {
-            "scheduled": str(scheduled_appt.id),
-            "confirmed": str(confirmed_appt.id),
-            "cancelled": str(cancelled_appt.id),
-            "completed": str(completed_appt.id),
-            "no_show": str(noshow_appt.id),
+            "scheduled": appt_ids.get("scheduled"),
+            "confirmed": appt_ids.get("confirmed"),
+            "cancelled": appt_ids.get("cancelled"),
+            "completed": appt_ids.get("completed"),
+            "no_show": appt_ids.get("no_show"),
         },
         "captured_notifications": captured_count,
+        "created_any": created_any,
     }
 
 
-def _seed_isolation_tenant(db: Session, passwords: dict[str, str]) -> dict[str, Any]:
+def _reconcile_isolation_tenant(db: Session, passwords: dict[str, str] | None) -> dict[str, Any]:
     """A SECOND tenant used exclusively by the tenant-isolation E2E
     scenario - never referenced by any other scenario, so a leak would
     be unambiguous (see tasks/current/task.md "Seed tenants")."""
-    tenant = Tenant(
-        name="Internal Test Isolation Tenant",
-        slug=ISOLATION_TENANT_SLUG,
-        status=TenantStatus.ACTIVE,
+    tenant, tenant_created = _ensure_tenant(
+        db, name="Internal Test Isolation Tenant", slug=ISOLATION_TENANT_SLUG
     )
-    db.add(tenant)
-    db.flush()
 
-    password = passwords[ISOLATION_OWNER_PASSWORD_ENV_VAR]
-    account = _make_account(
-        db,
-        email="isolation-owner@internal-test.example.test",
-        display_name="Internal Test Isolation Owner",
-        password=password,
+    email = "isolation-owner@internal-test.example.test"
+    password = passwords.get(ISOLATION_OWNER_PASSWORD_ENV_VAR) if passwords else None
+    account, account_created = _ensure_account(
+        db, email=email, display_name="Internal Test Isolation Owner", password=password
     )
-    _membership(db, tenant, account.id, MembershipRole.OWNER)
+    _member, membership_created = _ensure_membership(
+        db, tenant.id, account.id, MembershipRole.OWNER
+    )
 
     owner_context = TenantContext(
         user_id=account.id,
@@ -395,114 +735,150 @@ def _seed_isolation_tenant(db: Session, passwords: dict[str, str]) -> dict[str, 
         membership_status=MembershipStatus.ACTIVE,
     )
 
-    room = ClinicRoom(
-        tenant_id=tenant.id,
+    room, room_created = _ensure_room(
+        db,
+        tenant.id,
         name="Isolation Room",
         code="ISO1",
         description="Isolation-tenant-only synthetic room.",
-        status=ClinicRoomStatus.ACTIVE,
     )
-    db.add(room)
-    service_type = AppointmentServiceType(
-        tenant_id=tenant.id,
+    service_type, service_type_created = _ensure_service_type(
+        db,
+        tenant.id,
         name="Isolation Checkup",
         code="ISOGEN",
         description="Isolation-tenant-only synthetic service type.",
-        default_duration_minutes=30,
-        buffer_before_minutes=0,
-        buffer_after_minutes=0,
-        status=ServiceTypeStatus.ACTIVE,
+        duration_minutes=30,
     )
-    db.add(service_type)
-    db.flush()
-    for day_of_week in range(7):
-        db.add(
-            ProviderSchedule(
-                tenant_id=tenant.id,
-                provider_user_id=account.id,
-                day_of_week=day_of_week,
-                start_time=time(0, 0),
-                end_time=time(23, 59),
-                effective_from=date(2020, 1, 1),
-                effective_until=None,
-                room_id=room.id,
-                status=ProviderScheduleStatus.ACTIVE,
-            )
-        )
-    db.flush()
+    schedules_created = _ensure_provider_schedules(db, tenant.id, account.id, room.id)
 
-    patient = PatientService(db).create(
+    patient_service = PatientService(db)
+    comm_pref_service = PatientCommunicationPreferenceService(db)
+    appointment_service = AppointmentService(db)
+
+    patient, patient_created = _ensure_patient(
+        patient_service,
+        comm_pref_service,
         owner_context,
-        first_name="Isolation",
-        last_name="OnlyPatient",
-        middle_name=None,
-        preferred_name=None,
-        date_of_birth=date(1985, 5, 5),
-        administrative_sex=None,
-        primary_phone="+0000009999",
+        first="Isolation",
+        last="OnlyPatient",
+        suffix="9999",
         email="isolation.only@patients.example.test",
-        secondary_phone=None,
-        address_line1=None,
-        address_line2=None,
-        city=None,
-        postal_code=None,
-        country_code=None,
+        date_of_birth=date(1985, 5, 5),
         notes="Isolation-tenant-only synthetic patient - never referenced by any other scenario.",
-        duplicate_override=False,
-        override_reason=None,
     )
-
-    starts_at = datetime.now(UTC) + timedelta(days=4)
-    appointment = AppointmentService(db).create(
+    appointment, appointment_created = _ensure_appointment(
+        appointment_service,
+        patient_service,
+        db,
         owner_context,
+        patient_id=patient.id,
         provider_user_id=account.id,
         room_id=room.id,
         service_type_id=service_type.id,
-        starts_at=starts_at,
-        ends_at=starts_at + timedelta(minutes=30),
-        patient_display_name=None,
-        patient_phone=None,
-        patient_email=None,
+        minutes_ahead=60 * 24 * 4,
         notes="Isolation-tenant-only synthetic appointment.",
-        patient_id=patient.id,
+        transition="scheduled",
+    )
+
+    created_any = any(
+        [
+            tenant_created,
+            account_created,
+            membership_created,
+            room_created,
+            service_type_created,
+            schedules_created > 0,
+            patient_created,
+            appointment_created,
+        ]
     )
 
     return {
         "tenant_slug": ISOLATION_TENANT_SLUG,
         "tenant_id": str(tenant.id),
+        "tenant_created": tenant_created,
         "owner_email": account.normalized_email,
+        "account_created": account_created,
+        "membership_created": membership_created,
+        "room_created": room_created,
+        "service_type_created": service_type_created,
+        "schedules_created": schedules_created,
+        "patient_created": patient_created,
+        "appointment_created": appointment_created,
         "patient_id": str(patient.id),
         "appointment_id": str(appointment.id),
+        "created_any": created_any,
     }
 
 
+def _accounts_incomplete(db: Session) -> bool:
+    """True if any of the six required accounts is missing - i.e.
+    password validation is actually needed before mutation starts. Lets a
+    pure non-account artifact repair (e.g. a deleted reminder rule, with
+    every account already present) proceed without requiring every
+    password env var to be set/valid - preserving the original
+    convenience that a fully-account-complete environment needs no
+    password variables at all to repeat/repair its remaining artifacts."""
+    for _role, local_part, _display_name, _env_var in _ROLE_ACCOUNTS:
+        if _get_account_by_email(db, f"{local_part}@internal-test.example.test") is None:
+            return True
+    if _get_account_by_email(db, "isolation-owner@internal-test.example.test") is None:
+        return True
+    return False
+
+
 def seed(db: Session, settings: Settings | None = None) -> dict[str, Any]:
-    """Runs the full synthetic seed inside ONE transaction. Idempotent at
-    the tenant level: if a tenant with `PRIMARY_TENANT_SLUG` already
-    exists, this is a safe no-op (never a duplicate, never an overwrite
-    of existing data)."""
+    """Reconciles the full synthetic dataset inside ONE transaction.
+    Every managed entity (both tenants, all accounts/memberships, the
+    supporting scheduling records, and the seeded patients/appointments)
+    is checked and created independently by a stable natural key - never
+    a single "primary tenant exists" marker (Codex repair finding,
+    MED-008 repair cycle). Returns:
+
+    - `"seeded"` - neither tenant existed before this call, and this run
+      created the entire dataset for the first time.
+    - `"reconciled"` - at least one entity was missing and has now been
+      created/repaired, but this was not a from-empty first run.
+    - `"already_seeded"` - every managed entity was already present;
+      nothing was created.
+
+    Never a duplicate, never an overwrite of an existing (possibly
+    manually-edited) row - see the `_ensure_*` helpers above."""
     settings = settings or get_settings()
     _require_seed_allowed(settings)
 
-    existing_primary = db.query(Tenant).filter(Tenant.slug == PRIMARY_TENANT_SLUG).one_or_none()
-    if existing_primary is not None:
-        logger.info("Internal test seed data already present - skipping (idempotent no-op).")
-        return {"status": "already_seeded", "tenant_slug": PRIMARY_TENANT_SLUG}
+    primary_existed_before = _get_tenant_by_slug(db, PRIMARY_TENANT_SLUG) is not None
+    isolation_existed_before = _get_tenant_by_slug(db, ISOLATION_TENANT_SLUG) is not None
 
-    # Validates EVERY required password before opening any write - a
-    # missing/invalid variable refuses the whole run with zero partial
-    # mutation (see `_load_required_passwords`/`_require_password`).
-    passwords = _load_required_passwords()
+    # Validates EVERY required password before opening any write, but
+    # ONLY when at least one account actually needs creating - a missing/
+    # invalid variable refuses the whole run with zero partial mutation
+    # (see `_load_required_passwords`/`_require_password`), while a pure
+    # artifact repair with all accounts already present needs no
+    # password variables at all.
+    passwords = _load_required_passwords() if _accounts_incomplete(db) else None
 
     try:
-        primary_summary = _seed_primary_tenant(db, passwords)
-        isolation_summary = _seed_isolation_tenant(db, passwords)
+        primary_result = _reconcile_primary_tenant(db, passwords)
+        isolation_result = _reconcile_isolation_tenant(db, passwords)
         db.commit()
     except Exception:
         db.rollback()
         raise
 
-    return {"status": "seeded", "primary": primary_summary, "isolation": isolation_summary}
+    created_any = primary_result["created_any"] or isolation_result["created_any"]
+    fresh = not primary_existed_before and not isolation_existed_before
+
+    if fresh and created_any:
+        status = "seeded"
+    elif created_any:
+        status = "reconciled"
+    else:
+        status = "already_seeded"
+        logger.info("Internal test seed data already present - skipping (idempotent no-op).")
+
+    return {"status": status, "primary": primary_result, "isolation": isolation_result}
 
 
 def main() -> int:
@@ -525,10 +901,34 @@ def main() -> int:
     finally:
         db.close()
 
-    print(f"seed status: {summary['status']}")
-    if summary["status"] == "seeded":
-        print(f"primary tenant: {summary['primary']['tenant_slug']}")
-        print(f"isolation tenant: {summary['isolation']['tenant_slug']}")
+    primary = summary["primary"]
+    isolation = summary["isolation"]
+    # Safe summary only - counts and slugs, never passwords, raw PII,
+    # password hashes, or database URLs (see tasks/current/task.md "Seed
+    # summary").
+    tenants_created = int(primary["tenant_created"]) + int(isolation["tenant_created"])
+    users_created = primary["accounts_created"] + int(isolation["account_created"])
+    memberships_created = primary["memberships_created"] + int(isolation["membership_created"])
+    rooms_created = int(primary["room_created"]) + int(isolation["room_created"])
+    service_types_created = int(primary["service_type_created"]) + int(
+        isolation["service_type_created"]
+    )
+    schedules_created = primary["schedules_created"] + isolation["schedules_created"]
+    reminder_rules_created = int(primary["reminder_rule_created"])
+    patients_created = primary["patients_created"] + int(isolation["patient_created"])
+    appointments_created = primary["appointments_created"] + int(isolation["appointment_created"])
+
+    print(
+        f"seed status: {summary['status']} "
+        f"tenants_created={tenants_created} users_created={users_created} "
+        f"memberships_created={memberships_created} rooms_created={rooms_created} "
+        f"service_types_created={service_types_created} schedules_created={schedules_created} "
+        f"reminder_rules_created={reminder_rules_created} patients_created={patients_created} "
+        f"appointments_created={appointments_created}"
+    )
+    if summary["status"] in ("seeded", "reconciled"):
+        print(f"primary tenant: {primary['tenant_slug']}")
+        print(f"isolation tenant: {isolation['tenant_slug']}")
     return 0
 
 

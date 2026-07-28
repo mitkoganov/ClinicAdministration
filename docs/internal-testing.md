@@ -63,11 +63,13 @@ with a message naming only the missing/invalid variable, never its
 value, if any of these are unset.
 
 Rotation: change the value of the relevant variable and re-run the seed
-(existing accounts are not currently updated by a repeat seed — reset the
-environment first if you need to change an in-use password; see
-"Resetting" below). Cleanup: unset the variables in your shell, or delete
-your local `.env.test-environment` file, when you are done — nothing
-reads them outside this environment.
+(an already-existing account's password is never reset by a
+reconciliation run — this is deliberate, not a gap: `seed()` only ever
+creates what is missing, never mutates a field on a row that already
+exists. Reset the environment first if you need to change an in-use
+password; see "Resetting" below). Cleanup: unset the variables in your
+shell, or delete your local `.env.test-environment` file, when you are
+done — nothing reads them outside this environment.
 
 ## Startup
 
@@ -107,11 +109,29 @@ seed it explicitly:
 docker compose --env-file .env.test-environment -f docker-compose.yml -f docker-compose.test-env.yml --profile seed run --rm seed
 ```
 
-This is idempotent — running it again when data already exists is a
-safe no-op (see `backend/app/seed.py`). It refuses to run outside
-`environment=test`/`development`, and it refuses (before any database
-mutation) if any required password variable is missing, empty,
-whitespace-only, a placeholder marker, or fails the password policy.
+This reconciles the dataset rather than checking a single marker (MED-008
+repair cycle, Codex finding): every managed tenant, account, membership,
+scheduling record, patient, and appointment is checked and created
+independently by a stable natural key. Rerunning it prints one of three
+statuses:
+
+- `seeded` — the database was empty; the entire dataset was created for
+  the first time.
+- `reconciled` — at least one managed entity was missing (e.g. the
+  isolation tenant, or one role account, was deleted) and has now been
+  repaired, without touching anything that already existed correctly.
+- `already_seeded` — every managed entity was already present; nothing
+  was created.
+
+It never overwrites or deletes an existing row (including never
+resetting an existing account's password — see "Rotation" below), never
+duplicates an account/membership/patient/appointment, and never touches
+a record you created manually through the UI. It refuses to run outside
+`environment=test`/`development`, and it refuses (before creating any
+account) if a required password variable is missing, empty, whitespace-
+only, a placeholder marker, or fails the password policy — unless every
+account is already present, in which case a pure artifact repair (e.g. a
+deleted reminder rule) needs no password variables at all.
 
 ## Test accounts
 

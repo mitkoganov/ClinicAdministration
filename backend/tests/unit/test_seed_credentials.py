@@ -106,3 +106,43 @@ def test_seed_module_has_no_committed_password_fallback_literal():
         assert f'os.environ.get("{env_var}", ' not in source
         assert f"os.environ.get('{env_var}', " not in source
     assert f'os.environ.get("{ISOLATION_OWNER_PASSWORD_ENV_VAR}", ' not in source
+
+
+# --- Reconciliation structural invariants (Codex repair finding, MED-008
+# repair cycle) - pure, DB-free checks on the fixed specs the
+# reconciliation helpers key their natural-key lookups on. The actual
+# reconcile/create-vs-skip behavior is exercised against a real database
+# in tests/integration/test_seed.py, since every `_ensure_*` helper
+# queries the DB.
+
+
+def test_primary_patient_specs_has_five_distinct_natural_keys():
+    from app.seed import _PRIMARY_PATIENT_SPECS
+
+    assert len(_PRIMARY_PATIENT_SPECS) == 5
+    emails = [spec[3] for spec in _PRIMARY_PATIENT_SPECS]
+    assert len(set(emails)) == 5, "each seeded patient's email must be a unique natural key"
+
+
+def test_primary_patient_specs_cover_every_appointment_transition():
+    from app.seed import _PRIMARY_PATIENT_SPECS
+
+    transitions = {spec[5] for spec in _PRIMARY_PATIENT_SPECS}
+    assert transitions == {"scheduled", "confirmed", "cancelled", "completed", "no_show"}
+
+
+def test_ensure_account_refuses_to_create_without_a_loaded_password():
+    """Defensive guard: if `_accounts_incomplete` and `_ensure_account`
+    ever disagree about whether an account is missing, creation must
+    refuse loudly (never silently proceed with no password)."""
+    from unittest.mock import MagicMock
+
+    from app.seed import _ensure_account
+
+    fake_db = MagicMock()
+    fake_db.query.return_value.filter.return_value.one_or_none.return_value = None
+
+    with pytest.raises(SeedRefusedError, match="no password was loaded"):
+        _ensure_account(
+            fake_db, email="owner@internal-test.example.test", display_name="x", password=None
+        )

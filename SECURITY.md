@@ -670,6 +670,19 @@ begins.
   Compose (the smoke test, and Playwright) - neither ever logs a value,
   neither ever overwrites a variable already exported in the calling
   shell, and both are a silent no-op when the file is absent.
+* **Threat: `seed()` treating "the primary tenant exists" as proof the
+  entire dataset is present (Codex repair finding, MED-008 repair
+  cycle).** A partially-missing environment (e.g. the isolation tenant,
+  or one role account, deleted) used to be stuck until a destructive
+  reset, since a rerun of the seed no-opped on the primary tenant alone.
+  `app.seed` now reconciles every managed tenant/account/membership/
+  scheduling-record/patient/appointment independently by a stable
+  natural key (slug/email/code/day-of-week) and reports `seeded`/
+  `reconciled`/`already_seeded` accordingly - never a duplicate, never an
+  overwrite of an existing row's fields (in particular, an existing
+  account's password is never reset by a reconciliation run - see
+  `docs/internal-testing.md` → "Rotation"), and never touches a record an
+  operator created manually through the UI.
 
 ## Logging
 
