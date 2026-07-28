@@ -23,7 +23,7 @@
     "check:playwright-evidence-conversion": "node scripts/check-playwright-evidence-conversion.ts",
     "e2e": "playwright test",
     "e2e:install": "playwright install --with-deps chromium",
-    "e2e:evidence": "playwright test && node scripts/convert-playwright-json-to-evidence.ts test-results/playwright-results.json ../reports/feature-med-008-internal-test-environment-e2e-stabilization/playwright-validation.md"
+    "e2e:evidence": "node scripts/run-e2e-with-evidence.ts"
   },
   "dependencies": {
     "next": "16.2.10",

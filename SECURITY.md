@@ -698,6 +698,21 @@ begins.
   added, and no network call of any kind is made for either channel.
   Destination masking (`destination_masked`) is unchanged and applies
   identically regardless of channel.
+* **Threat: persisted MED-008 evidence reports (Codex repair finding,
+  MED-008 repair cycle) leaking a credential, cookie, token, or raw
+  exception detail.** Every evidence writer (`run-smoke-test.ps1`,
+  `run-runtime-validation.ps1`, `run-backup-restore-validation.ps1`,
+  `frontend/scripts/convert-playwright-json-to-evidence.ts`) emits only
+  a fixed, safe set of fields (step/phase names, a deterministic
+  `safe_error_code` slug, counts, booleans, the git commit, a UTC
+  timestamp) - never a password value, an env file's contents, a raw
+  `Exception`/stack trace, a cookie/session token, or a full HTTP
+  response body. A FAIL report (including one from an early preflight
+  failure, e.g. a missing `SEED_OWNER_PASSWORD`) is written through the
+  exact same code path as a PASS report and atomically replaces any
+  prior report at that path - a stale PASS can never survive a
+  subsequent failing run, and a failing run can never be silently
+  dropped in favor of an old PASS.
 
 ## Logging
 

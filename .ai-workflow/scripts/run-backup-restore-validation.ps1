@@ -45,55 +45,65 @@ $restoreResult = "FAIL"
 $resetResult = "FAIL"
 $postRestoreSmoke = $null
 
-Push-Location $repoRoot
+# Single evidence-finalization path (Codex repair finding, MED-008
+# repair cycle, same gap audited from run-smoke-test.ps1) - the outer
+# try/catch below guarantees the report-writing block after it is always
+# reached, even if an unhandled exception interrupts the middle of this
+# orchestration (every result variable already defaults to FAIL/0/null
+# above, before this runs).
 try {
-    $backupOutput = & pwsh -NoProfile -File ".ai-workflow/scripts/run-backup-test-environment.ps1" -EnvFile $EnvFile 2>&1
-    $backupExit = $LASTEXITCODE
-    $backupOutput | ForEach-Object { Write-Host $_ }
-    $backupResult = if ($backupExit -eq 0) { "PASS" } else { "FAIL" }
-    $sizeMatch = [regex]::Match(($backupOutput -join "`n"), '\((\d+) bytes\)')
-    if ($sizeMatch.Success) { $backupSizeBytes = [int]$sizeMatch.Groups[1].Value }
+    Push-Location $repoRoot
+    try {
+        $backupOutput = & pwsh -NoProfile -File ".ai-workflow/scripts/run-backup-test-environment.ps1" -EnvFile $EnvFile 2>&1
+        $backupExit = $LASTEXITCODE
+        $backupOutput | ForEach-Object { Write-Host $_ }
+        $backupResult = if ($backupExit -eq 0) { "PASS" } else { "FAIL" }
+        $sizeMatch = [regex]::Match(($backupOutput -join "`n"), '\((\d+) bytes\)')
+        if ($sizeMatch.Success) { $backupSizeBytes = [int]$sizeMatch.Groups[1].Value }
 
-    if ($backupResult -eq "PASS") {
-        $resetOutput = & pwsh -NoProfile -File ".ai-workflow/scripts/run-reset-test-environment.ps1" -ConfirmReset -EnvFile $EnvFile 2>&1
-        $resetExit = $LASTEXITCODE
-        $resetOutput | ForEach-Object { Write-Host $_ }
-        $resetResult = if ($resetExit -eq 0) { "PASS" } else { "FAIL" }
-    }
-
-    if ($resetResult -eq "PASS") {
-        $latestBackup = Get-ChildItem -Path ".internal-test-backups" -Filter "*.sql" -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if (-not $latestBackup) {
-            Write-Host "No backup file found to restore." -ForegroundColor Red
-        } else {
-            $restoreOutput = & pwsh -NoProfile -File ".ai-workflow/scripts/run-restore-test-environment.ps1" `
-                -BackupFile $latestBackup.FullName -ConfirmRestore -EnvFile $EnvFile -PostgresUser $PostgresUser -PostgresDb $PostgresDb 2>&1
-            $restoreExit = $LASTEXITCODE
-            $restoreOutput | ForEach-Object { Write-Host $_ }
-            $restoreResult = if ($restoreExit -eq 0) { "PASS" } else { "FAIL" }
+        if ($backupResult -eq "PASS") {
+            $resetOutput = & pwsh -NoProfile -File ".ai-workflow/scripts/run-reset-test-environment.ps1" -ConfirmReset -EnvFile $EnvFile 2>&1
+            $resetExit = $LASTEXITCODE
+            $resetOutput | ForEach-Object { Write-Host $_ }
+            $resetResult = if ($resetExit -eq 0) { "PASS" } else { "FAIL" }
         }
-    }
 
-    if ($restoreResult -eq "PASS") {
-        $tempSmokeReport = Join-Path $repoRoot "reports\feature-med-008-internal-test-environment-e2e-stabilization\.post-restore-smoke.tmp.md"
-        & pwsh -NoProfile -File ".ai-workflow/scripts/run-smoke-test.ps1" -EnvFile $EnvFile -ReportPath "reports/feature-med-008-internal-test-environment-e2e-stabilization/.post-restore-smoke.tmp.md" 2>&1 |
-            ForEach-Object { Write-Host $_ }
-        if (Test-Path $tempSmokeReport) {
-            $smokeContent = Get-Content -Raw -Encoding utf8 -Path $tempSmokeReport
-            $postRestoreSmoke = @{}
-            $match = [regex]::Match($smokeContent, '```[^\r\n]*\r?\n(?<body>.*?)\r?\n```', [System.Text.RegularExpressions.RegexOptions]::Singleline)
-            if ($match.Success) {
-                foreach ($line in ($match.Groups["body"].Value -split "`r?`n")) {
-                    $parts = $line -split ":", 2
-                    if ($parts.Count -eq 2) { $postRestoreSmoke[$parts[0].Trim()] = $parts[1].Trim() }
-                }
+        if ($resetResult -eq "PASS") {
+            $latestBackup = Get-ChildItem -Path ".internal-test-backups" -Filter "*.sql" -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if (-not $latestBackup) {
+                Write-Host "No backup file found to restore." -ForegroundColor Red
+            } else {
+                $restoreOutput = & pwsh -NoProfile -File ".ai-workflow/scripts/run-restore-test-environment.ps1" `
+                    -BackupFile $latestBackup.FullName -ConfirmRestore -EnvFile $EnvFile -PostgresUser $PostgresUser -PostgresDb $PostgresDb 2>&1
+                $restoreExit = $LASTEXITCODE
+                $restoreOutput | ForEach-Object { Write-Host $_ }
+                $restoreResult = if ($restoreExit -eq 0) { "PASS" } else { "FAIL" }
             }
-            Remove-Item -LiteralPath $tempSmokeReport -Force
         }
+
+        if ($restoreResult -eq "PASS") {
+            $tempSmokeReport = Join-Path $repoRoot "reports\feature-med-008-internal-test-environment-e2e-stabilization\.post-restore-smoke.tmp.md"
+            & pwsh -NoProfile -File ".ai-workflow/scripts/run-smoke-test.ps1" -EnvFile $EnvFile -ReportPath "reports/feature-med-008-internal-test-environment-e2e-stabilization/.post-restore-smoke.tmp.md" 2>&1 |
+                ForEach-Object { Write-Host $_ }
+            if (Test-Path $tempSmokeReport) {
+                $smokeContent = Get-Content -Raw -Encoding utf8 -Path $tempSmokeReport
+                $postRestoreSmoke = @{}
+                $match = [regex]::Match($smokeContent, '```[^\r\n]*\r?\n(?<body>.*?)\r?\n```', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+                if ($match.Success) {
+                    foreach ($line in ($match.Groups["body"].Value -split "`r?`n")) {
+                        $parts = $line -split ":", 2
+                        if ($parts.Count -eq 2) { $postRestoreSmoke[$parts[0].Trim()] = $parts[1].Trim() }
+                    }
+                }
+                Remove-Item -LiteralPath $tempSmokeReport -Force
+            }
+        }
+    } finally {
+        Pop-Location
     }
-} finally {
-    Pop-Location
+} catch {
+    Write-Host "BACKUP/RESTORE VALIDATION FAILED: $($_.Exception.Message)" -ForegroundColor Red
 }
 
 $overallResult = if ($backupResult -eq "PASS" -and $resetResult -eq "PASS" -and $restoreResult -eq "PASS" -and $postRestoreSmoke -and $postRestoreSmoke["overall_result"] -eq "PASS") { "PASS" } else { "FAIL" }

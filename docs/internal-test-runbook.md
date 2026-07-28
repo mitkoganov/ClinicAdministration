@@ -101,6 +101,20 @@ that already existed was touched (see `backend/app/seed.py`'s own
 reconciliation contract). Re-run the seed again to confirm it now
 reports `already_seeded`.
 
+**Smoke evidence shows `overall_result: FAIL`** (when run with
+`-ReportPath` — see `docs/internal-testing.md` → "Smoke test") — read
+the report's `phase` field first: `preflight` means the script never
+even made an HTTP call (e.g. `safe_error_code: missing_seed_owner_password`
+— set `SEED_OWNER_PASSWORD` or fix `.env.test-environment`, then rerun);
+`runtime` means it reached the stack but a specific check failed — the
+`failed_step` field names exactly which one (e.g. `login succeeds`).
+Neither the report nor this runbook ever needs the actual password value
+to diagnose the failure. After correcting the underlying config, simply
+rerun the same command with the same `-ReportPath` — the new run's
+result (PASS or FAIL) always fully replaces whatever was written before;
+a corrected rerun's PASS report can never be shadowed by a stale FAIL
+(or vice versa).
+
 **Database persistence** — the `postgres` service in this overlay uses
 the named volume `postgres-test-env-data` (see `docker-compose.test-env.yml`),
 never the plain developer `postgres-data` volume. `docker compose ...

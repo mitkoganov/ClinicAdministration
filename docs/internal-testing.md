@@ -203,6 +203,28 @@ Checks frontend reachability, backend `/health`/`/ready`, migration
 head, a real login, tenant context, patients/appointments/notification-
 settings reads, and logout. Exits non-zero on the first failing step.
 
+Add `-ReportPath <path>` to persist a compact, credential-free evidence
+report (see `reports/feature-med-008-internal-test-environment-e2e-stabilization/smoke-validation.md`
+for the canonical path this task's own evidence uses):
+
+```
+pwsh -NoProfile -File .ai-workflow/scripts/run-smoke-test.ps1 -ReportPath "reports/feature-med-008-internal-test-environment-e2e-stabilization/smoke-validation.md"
+```
+
+A report is written on **every** exit path, PASS or FAIL — including a
+preflight failure (missing `SEED_OWNER_PASSWORD`, missing `.env.test-
+environment`) that happens before any HTTP call is even attempted (MED-008
+repair cycle, Codex finding: an earlier version of this script skipped
+the report writer entirely on exactly those preflight failures, the
+cases most relevant to diagnosing a broken setup). The report's
+`overall_result` field is `PASS` or `FAIL`; on `FAIL`, `phase` says
+whether the failure was in `preflight` or `runtime`, `failed_step` names
+which check failed, and `safe_error_code` gives a deterministic,
+non-secret code — never the password value, never the env file's
+contents, never a raw exception/stack trace. A stale report from a
+previous run is always fully replaced (atomic temp-file-then-rename),
+never left in place looking like a still-valid PASS.
+
 ## End-to-end tests (Playwright)
 
 All six `SEED_*_PASSWORD` variables must be set in the environment the
