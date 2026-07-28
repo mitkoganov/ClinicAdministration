@@ -344,6 +344,15 @@ $rootDotenvExampleRegex = '^\.env(\.[^.]+)*\.example$'
 # already skip this duplication (see the diff-collection code below); this
 # extends the same reasoning to modified lockfiles specifically.
 $lockfileBasenames = @("package-lock.json", "yarn.lock", "pnpm-lock.yaml")
+# This review script's OWN path (MED-008 repair cycle, further
+# packet-budget finding): every prior repair round that touches this
+# file adds to it, so its full-content dump keeps growing right
+# alongside its own diff - by now large enough on its own to push a
+# packet over budget. Same reasoning as the lockfile case immediately
+# above: a MODIFIED (not added) copy's actual delta is already fully
+# visible in the combined diff section, so a second full dump here is
+# pure duplication at this file's own considerable size.
+$noDuplicateFullContentPaths = @(".ai-workflow/scripts/run-review.ps1")
 
 function ConvertTo-NormalizedReviewPath {
     # Canonical form used ONLY for set-membership comparison (never for
@@ -839,6 +848,9 @@ function Build-ReviewPacket {
             # Still counted as reviewed/Tier<=2 for completeness purposes.
             Add-Section -Title "Tracked changed file ($statusCode): $relNorm (auto-generated lockfile)" -RelPath $relNorm `
                 -Content "Not re-embedded in full - this is an auto-generated dependency lockfile. Its actual change is already fully shown in the combined unified diff section above (it is a MODIFIED file, never excluded from that diff)." -Tier $tier
+        } elseif ($statusCode -ne "A" -and ($noDuplicateFullContentPaths -contains $relNorm)) {
+            Add-Section -Title "Tracked changed file ($statusCode): $relNorm (large tooling script - see diff)" -RelPath $relNorm `
+                -Content "Not re-embedded in full - its actual change is already fully shown in the combined unified diff section above (it is a MODIFIED file, never excluded from that diff). Full content is available in the working tree at this path." -Tier $tier
         } else {
             $content = Get-Content -Raw -Encoding utf8 -LiteralPath $fullPath
             $changedContentFence = Get-SafeFence -Content $content
