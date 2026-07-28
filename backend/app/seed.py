@@ -394,44 +394,63 @@ def _ensure_reminder_rule(
 
 
 def _ensure_tenant_sms_channel_enabled(db: Session, tenant_id: uuid.UUID) -> bool:
-    """SMS is a supported channel (see `SUPPORTED_PATIENT_FACING_CHANNELS`)
+    """Creation-only (Codex repair finding: this used to overwrite an
+    operator's later change back to the seed default on every rerun).
+    SMS is a supported channel (see `SUPPORTED_PATIENT_FACING_CHANNELS`)
     but `TenantNotificationSettings.sms_enabled` defaults to `False`
-    (email defaults on) - never flips any OTHER tenant setting, and never
-    resets it back to `False` on a later run (idempotent: only ever
-    turns it on if it is not already on)."""
-    settings = TenantNotificationSettingsRepository(db).get_or_create_default(tenant_id)
-    if settings.sms_enabled:
+    (email defaults on), so a brand-new settings row has SMS turned on
+    here to make the per-channel capture demo possible from a clean seed.
+    If the tenant's settings row already exists - regardless of its
+    current `sms_enabled` value - it is never written to: an operator
+    disabling SMS after the initial seed must survive every later rerun,
+    even though that means a rerun can no longer guarantee SMS capture
+    evidence on its own (see the per-channel capture tests, which cover
+    the CLEAN initial seed instead)."""
+    repo = TenantNotificationSettingsRepository(db)
+    if repo.get_by_tenant(tenant_id) is not None:
         return False
+    settings = repo.get_or_create_default(tenant_id)
     settings.sms_enabled = True
     db.flush()
     return True
 
 
 def _ensure_patient_notification_channel(
-    db: Session, tenant_id: uuid.UUID, patient_id: uuid.UUID, channel: NotificationChannel
+    db: Session,
+    tenant_id: uuid.UUID,
+    patient_id: uuid.UUID,
+    channel: NotificationChannel,
+    *,
+    patient_created: bool,
 ) -> bool:
-    """Ensures the patient's communication-preference row exists AND its
-    `preferred_channel` (plus the matching per-channel enabled flag)
-    matches `channel` - natural key is the preference row's own unique
-    `patient_id` index. Never touches any other preference field (the
-    various `*_notifications_enabled` event-type toggles stay at their
-    defaults)."""
-    preference = PatientCommunicationPreferenceRepository(db).get_or_create_default(
-        tenant_id, patient_id
-    )
-    changed = False
-    if preference.preferred_channel != channel:
-        preference.preferred_channel = channel
-        changed = True
-    if channel == NotificationChannel.SMS and not preference.sms_enabled:
+    """Creation-only (Codex repair finding: this used to reconcile
+    `preferred_channel`/`sms_enabled`/`email_enabled` back to the seed's
+    desired channel on EVERY run, silently reverting an operator's later
+    change - e.g. a patient's preferred channel edited via the real
+    preference service/API). The seed's own per-patient default channel is
+    applied in exactly two cases: the preference row does not exist yet
+    (missing-row reconciliation - recreates it with the desired channel),
+    or `patient_created` is `True` (the patient itself was just created
+    this run by `_ensure_patient`, which already eagerly created a plain
+    EMAIL-default preference row as part of that same call - this is still
+    "initial creation time" for the channel, not a later revisit). Any
+    OTHER already-existing row - for a patient that already existed before
+    this run - is never written to, however it got there (a prior seed run
+    or an operator edit). Never touches the event-type notification
+    toggles either way - those already default appropriately and are
+    outside this function's concern in both paths."""
+    repo = PatientCommunicationPreferenceRepository(db)
+    existing = repo.get_by_patient(tenant_id, patient_id)
+    if existing is not None and not patient_created:
+        return False
+    preference = repo.get_or_create_default(tenant_id, patient_id)
+    preference.preferred_channel = channel
+    if channel == NotificationChannel.SMS:
         preference.sms_enabled = True
-        changed = True
-    if channel == NotificationChannel.EMAIL and not preference.email_enabled:
+    if channel == NotificationChannel.EMAIL:
         preference.email_enabled = True
-        changed = True
-    if changed:
-        db.flush()
-    return changed
+    db.flush()
+    return True
 
 
 def _find_patient_by_email(
@@ -703,6 +722,7 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
     # for an SMS-preferring patient's messages to actually dispatch,
     # otherwise `NotificationOutboxService` skips them at enqueue time.
     tenant_sms_enabled_created = _ensure_tenant_sms_channel_enabled(db, tenant.id)
+    existing_tenant_settings_preserved = not tenant_sms_enabled_created
 
     patient_service = PatientService(db)
     comm_pref_service = PatientCommunicationPreferenceService(db)
@@ -710,7 +730,8 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
 
     patients_created = 0
     appointments_created = 0
-    channel_preferences_updated = 0
+    channel_preferences_created = 0
+    existing_patient_preferences_preserved = 0
     appt_ids: dict[str, str] = {}
     for (
         first,
@@ -735,8 +756,12 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
         )
         if patient_created:
             patients_created += 1
-        if _ensure_patient_notification_channel(db, tenant.id, patient.id, channel):
-            channel_preferences_updated += 1
+        if _ensure_patient_notification_channel(
+            db, tenant.id, patient.id, channel, patient_created=patient_created
+        ):
+            channel_preferences_created += 1
+        else:
+            existing_patient_preferences_preserved += 1
         appointment, appointment_created = _ensure_appointment(
             appointment_service,
             patient_service,
@@ -806,7 +831,7 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
             tenant_sms_enabled_created,
             patients_created > 0,
             appointments_created > 0,
-            channel_preferences_updated > 0,
+            channel_preferences_created > 0,
         ]
     )
 
@@ -822,9 +847,11 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
         "schedules_created": schedules_created,
         "reminder_rules_created": reminder_rules_created,
         "tenant_sms_enabled_created": tenant_sms_enabled_created,
+        "existing_tenant_settings_preserved": existing_tenant_settings_preserved,
         "patients_created": patients_created,
         "appointments_created": appointments_created,
-        "channel_preferences_updated": channel_preferences_updated,
+        "channel_preferences_created": channel_preferences_created,
+        "existing_patient_preferences_preserved": existing_patient_preferences_preserved,
         "appointments": {
             "scheduled": appt_ids.get("scheduled"),
             "confirmed": appt_ids.get("confirmed"),
@@ -1067,7 +1094,9 @@ def main() -> int:
         f"channels_required={channels_required} channels_ready={channels_ready} "
         f"email_messages_captured={primary['email_messages_captured']} "
         f"sms_messages_captured={primary['sms_messages_captured']} "
-        f"channel_preferences_updated={primary['channel_preferences_updated']}"
+        f"channel_preferences_created={primary['channel_preferences_created']} "
+        f"existing_tenant_settings_preserved={primary['existing_tenant_settings_preserved']} "
+        f"existing_patient_preferences_preserved={primary['existing_patient_preferences_preserved']}"
     )
     if summary["status"] in ("seeded", "reconciled"):
         print(f"primary tenant: {primary['tenant_slug']}")

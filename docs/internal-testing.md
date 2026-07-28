@@ -134,7 +134,17 @@ statuses:
 It never overwrites or deletes an existing row (including never
 resetting an existing account's password — see "Rotation" below), never
 duplicates an account/membership/patient/appointment, and never touches
-a record you created manually through the UI. It refuses to run outside
+a record you created manually through the UI. This extends to the two
+settings/preference rows below: once a tenant's notification settings
+row or a patient's communication-preference row exists, every field on
+it — `sms_enabled`, `email_enabled`, `preferred_channel`, every event-
+type toggle — is left exactly as it is, however you changed it (Codex
+repair finding, MED-008 repair cycle 5: these two rows used to be
+silently reset back to the seed's own default on every rerun). If you
+disable tenant SMS or change a seeded patient's preferred channel
+through the real settings/notification-history UI, a later reseed will
+never revert that change; it only ever recreates the row itself if you
+delete it outright, with the seed's original defaults. It refuses to run outside
 `environment=test`/`development`, and it refuses (before creating any
 account) if a required password variable is missing, empty, whitespace-
 only, a placeholder marker, or fails the password policy — unless every
@@ -145,10 +155,16 @@ deleted reminder rule) needs no password variables at all.
 (MED-008 repair cycle, Codex finding): one reminder rule is created per
 channel in `app.seed.SUPPORTED_PATIENT_FACING_CHANNELS` (currently EMAIL
 and SMS — read from the same `NotificationChannel` enum the rest of the
-codebase uses, never a hand-maintained list), SMS is explicitly turned
-on at the tenant level (it defaults off), and exactly one seeded patient
-prefers SMS so a real, captured SMS message exists alongside the EMAIL
-ones — see "Capture notifications" below.
+codebase uses, never a hand-maintained list). At the tenant's and each
+seeded patient's respective FIRST creation only, SMS is turned on at the
+tenant level (it defaults off) and exactly one seeded patient is set to
+prefer SMS, so a clean initial seed produces a real, captured SMS
+message alongside the EMAIL ones — see "Capture notifications" below.
+This is a one-time, creation-time default, not a standing guarantee: if
+you disable tenant SMS or move that patient off SMS afterward, a reseed
+will not turn it back on (see the non-destructive contract above) — to
+see the per-channel capture demo again, reset the environment to a
+clean database first.
 
 ## Test accounts
 

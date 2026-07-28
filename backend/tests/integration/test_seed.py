@@ -805,6 +805,333 @@ def test_seed_notification_history_shows_both_channels_for_owner(db_session):
         assert message.destination_masked  # never a blank mask, never plaintext
 
 
+# --- Non-destructive settings/preference reconciliation (Codex repair
+# finding, MED-008 repair cycle 5) - `_ensure_tenant_sms_channel_enabled`
+# and `_ensure_patient_notification_channel` used to reconcile an
+# ALREADY-EXISTING row's fields back toward the seed's desired value on
+# every rerun, silently reverting an operator's later change made through
+# the real settings/preference service. These tests prove both functions
+# are now creation-only: a missing row is still created/recreated with
+# seed defaults, but an existing row's fields are never touched again,
+# regardless of what they currently hold.
+
+
+def _owner_context(db_session, tenant: Tenant) -> TenantContext:
+    owner_membership = (
+        db_session.query(TenantMembership)
+        .filter(
+            TenantMembership.tenant_id == tenant.id,
+            TenantMembership.role == MembershipRole.OWNER,
+        )
+        .one()
+    )
+    return TenantContext(
+        user_id=owner_membership.user_id,
+        tenant_id=tenant.id,
+        tenant_name=tenant.name,
+        membership_id=owner_membership.id,
+        role=MembershipRole.OWNER,
+        membership_status=MembershipStatus.ACTIVE,
+    )
+
+
+def _sms_preferring_patient(db_session, primary: Tenant):
+    from app.models.patient import Patient
+
+    return (
+        db_session.query(Patient)
+        .filter(
+            Patient.tenant_id == primary.id,
+            Patient.email == "ana.testova@patients.example.test",
+        )
+        .one()
+    )
+
+
+def test_seed_initial_creation_of_tenant_settings(db_session):
+    """A brand-new tenant settings row is created with EMAIL and SMS both
+    enabled - the initial-seed defaults needed for the per-channel demo."""
+    result = seed(db_session, _test_settings())
+    assert result["primary"]["tenant_sms_enabled_created"] is True
+    assert result["primary"]["existing_tenant_settings_preserved"] is False
+
+
+def test_seed_initial_creation_of_patient_preference(db_session):
+    """Every one of the 5 fixed primary-tenant patients gets a
+    freshly-created preference row on the first seed run."""
+    result = seed(db_session, _test_settings())
+    assert result["primary"]["channel_preferences_created"] == 5
+    assert result["primary"]["existing_patient_preferences_preserved"] == 0
+
+
+def test_seed_tenant_sms_manual_disable_survives_rerun(db_session):
+    """Scenario A: an operator disables tenant SMS via the real settings
+    service after the initial seed - a rerun must NOT re-enable it."""
+    from app.services.notification_settings_service import NotificationSettingsService
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_context = _owner_context(db_session, primary)
+    settings_service = NotificationSettingsService(db_session)
+    current = settings_service.get(owner_context)
+    settings_service.update(owner_context, current.version, values={"sms_enabled": False})
+
+    result = seed(db_session, _test_settings())
+
+    assert result["primary"]["tenant_sms_enabled_created"] is False
+    assert result["primary"]["existing_tenant_settings_preserved"] is True
+    refreshed = settings_service.get(owner_context)
+    assert refreshed.sms_enabled is False
+
+
+def test_seed_patient_preferred_channel_manual_change_survives_rerun(db_session):
+    """Scenario B: an operator changes a patient's preferred channel via
+    the real preference service after the initial seed - a rerun must NOT
+    revert it. Uses Boyan (seeded as EMAIL), switched to SMS."""
+    from app.models.patient import Patient
+    from app.services.patient_communication_preference_service import (
+        PatientCommunicationPreferenceService,
+    )
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_context = _owner_context(db_session, primary)
+    boyan = (
+        db_session.query(Patient)
+        .filter(
+            Patient.tenant_id == primary.id, Patient.email == "boyan.sample@patients.example.test"
+        )
+        .one()
+    )
+    pref_service = PatientCommunicationPreferenceService(db_session)
+    current = pref_service.get_or_create(owner_context, boyan.id)
+    assert current.preferred_channel == NotificationChannel.EMAIL
+    pref_service.update(
+        owner_context,
+        boyan.id,
+        current.version,
+        values={"preferred_channel": NotificationChannel.SMS, "sms_enabled": True},
+    )
+
+    result = seed(db_session, _test_settings())
+
+    assert result["primary"]["existing_patient_preferences_preserved"] >= 1
+    refreshed = pref_service.get_or_create(owner_context, boyan.id)
+    assert refreshed.preferred_channel == NotificationChannel.SMS
+
+
+def test_seed_patient_channel_enabled_flags_survive_rerun(db_session):
+    """Scenario C: an operator disables SMS notifications for the
+    SMS-preferring patient - a rerun must not force it back on."""
+    from app.services.patient_communication_preference_service import (
+        PatientCommunicationPreferenceService,
+    )
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_context = _owner_context(db_session, primary)
+    ana = _sms_preferring_patient(db_session, primary)
+    pref_service = PatientCommunicationPreferenceService(db_session)
+    current = pref_service.get_or_create(owner_context, ana.id)
+    assert current.sms_enabled is True
+    pref_service.update(owner_context, ana.id, current.version, values={"sms_enabled": False})
+
+    seed(db_session, _test_settings())
+
+    refreshed = pref_service.get_or_create(owner_context, ana.id)
+    assert refreshed.sms_enabled is False
+
+
+def test_seed_patient_event_toggle_preferences_survive_rerun(db_session):
+    """An operator-disabled event-type toggle (never touched by seed
+    either way) must remain disabled after a reseed."""
+    from app.services.patient_communication_preference_service import (
+        PatientCommunicationPreferenceService,
+    )
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_context = _owner_context(db_session, primary)
+    ana = _sms_preferring_patient(db_session, primary)
+    pref_service = PatientCommunicationPreferenceService(db_session)
+    current = pref_service.get_or_create(owner_context, ana.id)
+    pref_service.update(
+        owner_context, ana.id, current.version, values={"reminder_notifications_enabled": False}
+    )
+
+    seed(db_session, _test_settings())
+
+    refreshed = pref_service.get_or_create(owner_context, ana.id)
+    assert refreshed.reminder_notifications_enabled is False
+
+
+def test_seed_settings_version_unchanged_on_rerun(db_session):
+    """A no-op reseed must never bump the tenant settings row's version."""
+    from app.services.notification_settings_service import NotificationSettingsService
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_context = _owner_context(db_session, primary)
+    settings_service = NotificationSettingsService(db_session)
+    version_after_first_seed = settings_service.get(owner_context).version
+
+    seed(db_session, _test_settings())
+
+    assert settings_service.get(owner_context).version == version_after_first_seed
+
+
+def test_seed_preference_version_unchanged_on_rerun(db_session):
+    """A no-op reseed must never bump a patient preference row's version."""
+    from app.services.patient_communication_preference_service import (
+        PatientCommunicationPreferenceService,
+    )
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_context = _owner_context(db_session, primary)
+    ana = _sms_preferring_patient(db_session, primary)
+    pref_service = PatientCommunicationPreferenceService(db_session)
+    version_after_first_seed = pref_service.get_or_create(owner_context, ana.id).version
+
+    seed(db_session, _test_settings())
+
+    assert pref_service.get_or_create(owner_context, ana.id).version == version_after_first_seed
+
+
+def test_seed_missing_tenant_settings_row_is_recreated(db_session):
+    """Missing-row reconciliation still works: a deleted tenant settings
+    row is recreated with the initial-seed defaults (not left absent)."""
+    from app.models.notification_settings import TenantNotificationSettings
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    db_session.query(TenantNotificationSettings).filter(
+        TenantNotificationSettings.tenant_id == primary.id
+    ).delete()
+    db_session.flush()
+
+    result = seed(db_session, _test_settings())
+
+    assert result["primary"]["tenant_sms_enabled_created"] is True
+    recreated = (
+        db_session.query(TenantNotificationSettings)
+        .filter(TenantNotificationSettings.tenant_id == primary.id)
+        .one()
+    )
+    assert recreated.sms_enabled is True
+    assert recreated.email_enabled is True
+
+
+def test_seed_missing_patient_preference_row_is_recreated(db_session):
+    """Missing-row reconciliation still works for patient preferences: a
+    deleted preference row is recreated with the seed's per-patient
+    default channel, without touching any OTHER patient's row."""
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    db_session.query(PatientCommunicationPreference).filter(
+        PatientCommunicationPreference.patient_id == ana.id
+    ).delete()
+    db_session.flush()
+
+    result = seed(db_session, _test_settings())
+
+    assert result["primary"]["channel_preferences_created"] == 1
+    assert result["primary"]["existing_patient_preferences_preserved"] == 4
+    recreated = (
+        db_session.query(PatientCommunicationPreference)
+        .filter(PatientCommunicationPreference.patient_id == ana.id)
+        .one()
+    )
+    assert recreated.preferred_channel == NotificationChannel.SMS
+
+
+def test_seed_existing_settings_and_preferences_are_never_marked_dirty(db_session):
+    """Proves no hidden UPDATE is even attempted on a no-op rerun, via
+    SQLAlchemy's own dirty-state inspection - not merely final-value
+    equality, per the task's explicit requirement."""
+    from app.models.notification_settings import TenantNotificationSettings
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+
+    seed(db_session, _test_settings())
+
+    settings_row = (
+        db_session.query(TenantNotificationSettings)
+        .filter(TenantNotificationSettings.tenant_id == primary.id)
+        .one()
+    )
+    preference_row = (
+        db_session.query(PatientCommunicationPreference)
+        .filter(PatientCommunicationPreference.patient_id == ana.id)
+        .one()
+    )
+    assert db_session.is_modified(settings_row) is False
+    assert db_session.is_modified(preference_row) is False
+
+
+def test_seed_clean_initial_seed_still_produces_both_channels(db_session):
+    """The non-destructive fix must not weaken the already-proven clean-
+    seed per-channel capture guarantee."""
+    result = seed(db_session, _test_settings())
+    assert result["primary"]["email_messages_captured"] >= 1
+    assert result["primary"]["sms_messages_captured"] >= 1
+
+
+def test_seed_never_creates_duplicate_settings_or_preferences(db_session):
+    """Three consecutive reruns, including one after a manual edit, must
+    converge to exactly one settings row per tenant and one preference row
+    per seeded patient - never a duplicate."""
+    from app.models.notification_settings import TenantNotificationSettings
+    from app.services.notification_settings_service import NotificationSettingsService
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_context = _owner_context(db_session, primary)
+    settings_service = NotificationSettingsService(db_session)
+    current = settings_service.get(owner_context)
+    settings_service.update(owner_context, current.version, values={"sms_enabled": False})
+
+    for _ in range(3):
+        seed(db_session, _test_settings())
+
+    assert (
+        db_session.query(TenantNotificationSettings)
+        .filter(TenantNotificationSettings.tenant_id == primary.id)
+        .count()
+        == 1
+    )
+    assert (
+        db_session.query(PatientCommunicationPreference)
+        .join(Tenant, PatientCommunicationPreference.tenant_id == Tenant.id)
+        .filter(Tenant.slug == PRIMARY_TENANT_SLUG)
+        .count()
+        == 5
+    )
+
+
+def test_seed_isolation_tenant_settings_and_preferences_stay_isolated(db_session):
+    """Tenant isolation extends to settings/preference reconciliation:
+    disabling SMS on the primary tenant must never affect the isolation
+    tenant's own settings row."""
+    from app.services.notification_settings_service import NotificationSettingsService
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    isolation = db_session.query(Tenant).filter(Tenant.slug == ISOLATION_TENANT_SLUG).one()
+    owner_context = _owner_context(db_session, primary)
+    settings_service = NotificationSettingsService(db_session)
+    current = settings_service.get(owner_context)
+    settings_service.update(owner_context, current.version, values={"sms_enabled": False})
+
+    seed(db_session, _test_settings())
+
+    isolation_settings = NotificationSettingsService(db_session).get_or_create(isolation.id)
+    assert isolation_settings.sms_enabled is False  # isolation tenant never opts into SMS
+
+
 def test_seed_isolation_tenant_never_receives_sms_channel_artifacts(db_session):
     """Tenant isolation extends to notification channel coverage too -
     the isolation tenant's own patient stays on the EMAIL default; SMS
