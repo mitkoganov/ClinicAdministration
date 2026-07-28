@@ -310,14 +310,22 @@ task configures, goes through a safe, non-network development transport.
 
 A reproducible, browser-testable internal environment — distinct from
 both the plain local-development workflow above and any real production
-deployment (there is none). One command starts a fully migrated,
-seeded-on-request stack you can log into with a real account and click
-through:
+deployment (there is none). Copy `.env.test-environment.example` to
+`.env.test-environment` (a local, untracked file — never `.env`, never
+committed) and fill in every `SEED_*_PASSWORD` value, then one command
+starts a fully migrated, seeded-on-request stack you can log into with a
+real account and click through:
 
 ```
-docker compose -f docker-compose.yml -f docker-compose.test-env.yml --profile worker up --build
-docker compose -f docker-compose.yml -f docker-compose.test-env.yml --profile seed run --rm seed
+docker compose --env-file .env.test-environment -f docker-compose.yml -f docker-compose.test-env.yml --profile worker up --build
+docker compose --env-file .env.test-environment -f docker-compose.yml -f docker-compose.test-env.yml --profile seed run --rm seed
 ```
+
+`--env-file .env.test-environment` is required on both commands — Docker
+Compose only auto-loads a plain `.env`, never this differently-named
+file (MED-008 repair cycle, Codex finding). The frontend is always
+reached at `http://localhost:3000` (never `127.0.0.1` — a browser treats
+the two as different sites for session-cookie purposes).
 
 See `docs/internal-testing.md` (tester guide: accounts, role matrix,
 smoke test, E2E tests, reset/backup/restore, acceptance checklist) and
