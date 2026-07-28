@@ -99,3 +99,17 @@ def test_settings_app_version_defaults_and_overrides(monkeypatch):
     assert Settings().app_version == "dev"
     monkeypatch.setenv("APP_VERSION", "abc1234")
     assert Settings().app_version == "abc1234"
+
+
+def test_resolved_cors_origins_empty_by_default():
+    assert Settings().resolved_cors_origins() == []
+
+
+def test_resolved_cors_origins_splits_and_trims(monkeypatch):
+    monkeypatch.setenv(
+        "CORS_ALLOWED_ORIGINS", " http://localhost:3000 , http://127.0.0.1:3000 ,"
+    )
+    assert Settings().resolved_cors_origins() == [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]

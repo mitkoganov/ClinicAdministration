@@ -58,6 +58,23 @@ class Settings(BaseSettings):
     # `development`).
     app_version: str = Field(default="dev")
     seed_enabled: bool = Field(default=False)
+    # A real browser session talking to this backend from a DIFFERENT
+    # origin (e.g. the internal test environment's frontend at
+    # http://localhost:3000 calling this backend at
+    # http://localhost:8000 - a different port is a different origin)
+    # needs an explicit CORS allowlist, or the browser blocks the
+    # response before any application code (including CSRF) ever runs -
+    # this was a genuine, previously-undiscovered gap: nothing in this
+    # codebase had ever exercised a real cross-origin browser session
+    # before MED-008's end-to-end stabilization found it. Empty by
+    # default (no change to any existing deployment's behavior) -
+    # comma-separated, explicit origins only, never a wildcard, since
+    # `allow_credentials=True` is required for the session cookie and
+    # CORS forbids combining a wildcard origin with credentials anyway.
+    cors_allowed_origins: str = Field(default="")
+
+    def resolved_cors_origins(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_allowed_origins.split(",") if origin.strip()]
 
     # --- MED-004: production authentication -----------------------------
     # Server-side session lifetimes (see app.services.session_service).

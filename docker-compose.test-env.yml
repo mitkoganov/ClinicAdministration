@@ -83,6 +83,11 @@ services:
       ENVIRONMENT: test
       SESSION_COOKIE_SECURE: "false"
       APP_VERSION: ${APP_VERSION:-internal-test}
+      # The frontend (port 3000) and this backend (port 8000) are
+      # different origins to a real browser even on the same host - see
+      # app.core.config.Settings.cors_allowed_origins for why this is
+      # required for a real browser session to work at all here.
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
       NOTIFICATION_DESTINATION_ENCRYPTION_KEY: ${NOTIFICATION_DESTINATION_ENCRYPTION_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
       PATIENT_IDENTIFIER_ENCRYPTION_KEY: ${PATIENT_IDENTIFIER_ENCRYPTION_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
       PATIENT_IDENTIFIER_LOOKUP_HMAC_KEY: ${PATIENT_IDENTIFIER_LOOKUP_HMAC_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}

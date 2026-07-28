@@ -17,7 +17,9 @@
     "check:appointment-conflict": "node scripts/check-appointment-conflict.ts",
     "check:patients-policy": "node scripts/check-patients-policy.ts",
     "check:notifications-policy": "node scripts/check-notifications-policy.ts",
-    "check:internal-test-environment-policy": "node scripts/check-internal-test-environment-policy.ts"
+    "check:internal-test-environment-policy": "node scripts/check-internal-test-environment-policy.ts",
+    "e2e": "playwright test",
+    "e2e:install": "playwright install --with-deps chromium"
   },
   "dependencies": {
     "next": "16.2.10",
@@ -25,6 +27,7 @@
     "react-dom": "19.2.4"
   },
   "devDependencies": {
+    "@playwright/test": "^1.62.0",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",

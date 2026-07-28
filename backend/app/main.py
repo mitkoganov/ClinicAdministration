@@ -1,4 +1,5 @@
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.appointments import router as appointments_router
 from app.api.auth import router as auth_router
@@ -36,6 +37,19 @@ def create_app() -> FastAPI:
         version="0.1.0",
         description="Foundation service — no business functionality yet.",
     )
+
+    cors_origins = settings.resolved_cors_origins()
+    if cors_origins:
+        # Explicit allowlist only, never a wildcard - required alongside
+        # `allow_credentials=True` for the session cookie to be sent/
+        # read cross-origin at all (see Settings.cors_allowed_origins).
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_origins,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
 
     register_error_handlers(app)
     register_invalid_session_cookie_clearing(app)
