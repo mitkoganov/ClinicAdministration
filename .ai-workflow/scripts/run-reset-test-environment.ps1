@@ -78,7 +78,14 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 if ($Seed) {
     Write-Host "Running the explicit seed step..."
-    docker compose @composeArgs --profile seed run --rm seed
+    # `--build` is REQUIRED here (Codex repair finding, MED-008 repair
+    # cycle): `docker compose run` never rebuilds an image on its own,
+    # unlike `up --build` above - the `seed` service's own profile is
+    # never active during that `up` call, so its image would otherwise
+    # stay silently stale (built once, long ago) even after `backend`/
+    # `worker` are rebuilt with current code, running an outdated
+    # `app.seed` indefinitely with no error or warning of any kind.
+    docker compose @composeArgs --profile seed run --build --rm seed
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 

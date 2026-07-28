@@ -318,7 +318,7 @@ real account and click through:
 
 ```
 docker compose --env-file .env.test-environment -f docker-compose.yml -f docker-compose.test-env.yml --profile worker up --build
-docker compose --env-file .env.test-environment -f docker-compose.yml -f docker-compose.test-env.yml --profile seed run --rm seed
+docker compose --env-file .env.test-environment -f docker-compose.yml -f docker-compose.test-env.yml --profile seed run --build --rm seed
 ```
 
 `--env-file .env.test-environment` is required on both commands — Docker

@@ -106,8 +106,16 @@ start this service and names the missing variable if any are unset),
 seed it explicitly:
 
 ```
-docker compose --env-file .env.test-environment -f docker-compose.yml -f docker-compose.test-env.yml --profile seed run --rm seed
+docker compose --env-file .env.test-environment -f docker-compose.yml -f docker-compose.test-env.yml --profile seed run --build --rm seed
 ```
+
+`--build` is required here specifically (MED-008 repair cycle, Codex
+finding) — `docker compose run` never rebuilds an image on its own, and
+the `seed` service's profile is never active during the plain `up
+--build` startup command above, so its image would otherwise silently
+stay stale (built once, long ago) even after `backend`/`worker` are
+rebuilt with current code — a code change to `app.seed` could then run
+invisibly against an old copy with no error or warning at all.
 
 This reconciles the dataset rather than checking a single marker (MED-008
 repair cycle, Codex finding): every managed tenant, account, membership,

@@ -62,7 +62,13 @@ try {
         $migrationRunnerResult = if (($resetOutput -join "`n") -match "reset complete") { "PASS" } else { "FAIL" }
         $seedFirstResult = if (($resetOutput -join "`n") -match "seed status: seeded") { "PASS" } else { "FAIL" }
 
-        $seedSecondOutput = & docker compose @composeArgs --profile seed run --rm seed 2>&1
+        # `--build` is REQUIRED on every `run --profile seed` below
+        # (Codex repair finding, MED-008 repair cycle): `docker compose
+        # run` never rebuilds on its own, and `seed`'s profile is never
+        # active during the plain `up --build` above - its image would
+        # otherwise silently stay stale (built once, long ago) even
+        # after backend/worker are rebuilt with current code.
+        $seedSecondOutput = & docker compose @composeArgs --profile seed run --build --rm seed 2>&1
         $seedSecondOutput | ForEach-Object { Write-Host $_ }
         $seedSecondResult = if (($seedSecondOutput -join "`n") -match "seed status: already_seeded") { "PASS" } else { "FAIL" }
 
@@ -87,7 +93,7 @@ try {
         Start-Sleep -Seconds 5
         $restartResult = if ($LASTEXITCODE -eq 0) { "PASS" } else { "FAIL" }
 
-        $postRestartSeedOutput = & docker compose @composeArgs --profile seed run --rm seed 2>&1
+        $postRestartSeedOutput = & docker compose @composeArgs --profile seed run --build --rm seed 2>&1
         $postRestartSeedOutput | ForEach-Object { Write-Host $_ }
         $persistenceVerified = ($postRestartSeedOutput -join "`n") -match "seed status: already_seeded"
     } finally {
