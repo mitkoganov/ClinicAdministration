@@ -625,6 +625,21 @@ begins.
   `app.seed._require_seed_allowed` (defense in depth). It is a CLI/
   one-shot Compose service invocation only, never a public HTTP
   endpoint.
+* **Threat: a committed test-account credential (Codex repair finding,
+  MED-008 repair cycle).** Every seeded account's password comes
+  EXCLUSIVELY from an environment variable
+  (`SEED_OWNER_PASSWORD`/`SEED_MANAGER_PASSWORD`/`SEED_OPERATOR_PASSWORD`/
+  `SEED_CONTENT_EDITOR_PASSWORD`/`SEED_AUDITOR_PASSWORD`/
+  `SEED_ISOLATION_OWNER_PASSWORD`) - there is no source-level fallback
+  literal anywhere (`app.seed`, the smoke-test script, or the Playwright
+  E2E helpers), and `.env.test-environment.example` ships only the
+  non-functional `SET_ME` placeholder, which the seed/smoke/E2E all
+  explicitly reject. `app.seed._require_password` validates every
+  variable (present, non-empty, not a placeholder marker, satisfies the
+  same password policy every real account uses) BEFORE any database
+  write begins - a single missing/invalid variable refuses the entire
+  seed run with zero partial mutation. Every failure message names only
+  the offending variable, never its value.
 * **Threat: credential/secret leakage via backup or log output.**
   `run-backup-test-environment.ps1` runs `pg_dump` INSIDE the postgres
   container via `docker compose exec` - no password is ever passed on

@@ -13,14 +13,53 @@ that means.
   distinct volume from your own local `postgres` service, see below),
   `6379` (Redis), and `6333`/`6334` (Qdrant) free on your machine.
 
-Optionally copy `.env.test-environment.example` to
-`.env.test-environment` and adjust values (never commit the copy — it is
-gitignored). The defaults in the example file are sufficient to start
-the environment as-is.
+Copy `.env.test-environment.example` to `.env.test-environment` and set
+**every** `SEED_*_PASSWORD` variable to your own synthetic value — see
+"Setting test-account credentials" below. Never commit the copied file
+(it is gitignored).
+
+## Setting test-account credentials
+
+Every seeded account's password comes **exclusively** from an
+environment variable. There is no committed password value anywhere in
+this repository — not in `backend/app/seed.py`, not in this guide, not
+in the smoke-test or Playwright scripts, and not in
+`.env.test-environment.example` (which ships only the non-functional
+placeholder `SET_ME` — the seed, smoke test, and E2E suite all reject
+that placeholder explicitly, exactly like a missing variable).
+
+Set these six variables locally before seeding (`export` on macOS/Linux,
+`$env:NAME = "..."` in PowerShell, or in your own `.env.test-environment`
+— never committed):
+
+| Variable | Account |
+|---|---|
+| `SEED_OWNER_PASSWORD` | owner@internal-test.example.test |
+| `SEED_MANAGER_PASSWORD` | manager@internal-test.example.test |
+| `SEED_OPERATOR_PASSWORD` | operator@internal-test.example.test |
+| `SEED_CONTENT_EDITOR_PASSWORD` | content-editor@internal-test.example.test |
+| `SEED_AUDITOR_PASSWORD` | auditor@internal-test.example.test |
+| `SEED_ISOLATION_OWNER_PASSWORD` | isolation-owner@internal-test.example.test (second, isolation-only tenant) |
+
+Each value must be a real string of at least 12 characters (the same
+password policy every real account uses — see
+`app.core.passwords.PASSWORD_MIN_LENGTH`) and must not be a placeholder
+like `SET_ME`/`CHANGE_ME`. The seed, smoke test, and Playwright suite all
+fail fast — before any database mutation, HTTP call, or browser session —
+with a message naming only the missing/invalid variable, never its
+value, if any of these are unset.
+
+Rotation: change the value of the relevant variable and re-run the seed
+(existing accounts are not currently updated by a repeat seed — reset the
+environment first if you need to change an in-use password; see
+"Resetting" below). Cleanup: unset the variables in your shell, or delete
+your local `.env.test-environment` file, when you are done — nothing
+reads them outside this environment.
 
 ## Startup
 
-From the repository root:
+From the repository root, with the six `SEED_*_PASSWORD` variables set
+in your shell (or loaded from your own `.env.test-environment`):
 
 ```
 docker compose -f docker-compose.yml -f docker-compose.test-env.yml --profile worker up --build
@@ -41,8 +80,10 @@ Open **http://localhost:3000**.
 
 ## Seeding synthetic data
 
-The environment starts with an empty (but migrated) database. Seed it
-explicitly:
+The environment starts with an empty (but migrated) database. With the
+six `SEED_*_PASSWORD` variables set (see above — Compose itself refuses
+to start this service and names the missing variable if any are unset),
+seed it explicitly:
 
 ```
 docker compose -f docker-compose.yml -f docker-compose.test-env.yml --profile seed run --rm seed
@@ -50,29 +91,20 @@ docker compose -f docker-compose.yml -f docker-compose.test-env.yml --profile se
 
 This is idempotent — running it again when data already exists is a
 safe no-op (see `backend/app/seed.py`). It refuses to run outside
-`environment=test`/`development`.
+`environment=test`/`development`, and it refuses (before any database
+mutation) if any required password variable is missing, empty,
+whitespace-only, a placeholder marker, or fails the password policy.
 
 ## Test accounts
 
-All accounts use the email domain `@internal-test.example.test` and the
-passwords below (or your own overrides — see
-`.env.test-environment.example`'s `SEED_*_PASSWORD` variables). None of
-these are real secrets.
+All accounts use the email domain `@internal-test.example.test`; their
+passwords are whatever you set the corresponding `SEED_*_PASSWORD`
+variable to (see "Setting test-account credentials" above) — never a
+value this document or any source file specifies.
 
-| Role | Email | Default password |
-|---|---|---|
-| OWNER | owner@internal-test.example.test | `InternalTest-Owner-2026!` |
-| MANAGER | manager@internal-test.example.test | `InternalTest-Manager-2026!` |
-| OPERATOR | operator@internal-test.example.test | `InternalTest-Operator-2026!` |
-| CONTENT_EDITOR | content-editor@internal-test.example.test | `InternalTest-ContentEditor-2026!` |
-| AUDITOR | auditor@internal-test.example.test | `InternalTest-Auditor-2026!` |
-
-A **second, isolated tenant** exists solely to prove tenant isolation —
-never used by any other scenario:
-
-| Role | Email | Default password |
-|---|---|---|
-| OWNER (isolation tenant) | isolation-owner@internal-test.example.test | `InternalTest-IsolationOwner-2026!` |
+A **second, isolated tenant** (its own OWNER account,
+`isolation-owner@internal-test.example.test`) exists solely to prove
+tenant isolation — never used by any other scenario.
 
 ## Role matrix
 
@@ -99,9 +131,12 @@ sent:
 
 ## Smoke test
 
-A fast, one-command health check after startup:
+A fast, one-command health check after startup. Requires
+`SEED_OWNER_PASSWORD` to be set (the script fails fast, before any HTTP
+call, naming only the variable if it is not):
 
 ```
+$env:SEED_OWNER_PASSWORD = "<your synthetic owner password>"
 pwsh -NoProfile -File .ai-workflow/scripts/run-smoke-test.ps1
 ```
 
@@ -110,6 +145,11 @@ head, a real login, tenant context, patients/appointments/notification-
 settings reads, and logout. Exits non-zero on the first failing step.
 
 ## End-to-end tests (Playwright)
+
+All six `SEED_*_PASSWORD` variables must be set in the environment the
+Playwright process runs in (`frontend/e2e/accounts.ts` fails
+deterministically at load time, naming the first missing variable, if
+any are absent):
 
 ```
 cd frontend

@@ -30,7 +30,7 @@ from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
-from app.core.passwords import hash_password
+from app.core.passwords import InvalidPasswordError, hash_password, validate_password_policy
 from app.core.tenant_context import TenantContext
 from app.db.session import SessionLocal
 from app.models.appointment import Appointment
@@ -55,46 +55,34 @@ logger = logging.getLogger("seed")
 PRIMARY_TENANT_SLUG = "internal-test-clinic"
 ISOLATION_TENANT_SLUG = "internal-test-isolation"
 
-# Role -> (email local-part, display name, env-var override name, safe
-# synthetic default password). Every default is >= the 12-character
-# password-policy minimum (see app.core.passwords.PASSWORD_MIN_LENGTH).
-_ROLE_ACCOUNTS: list[tuple[MembershipRole, str, str, str, str]] = [
-    (
-        MembershipRole.OWNER,
-        "owner",
-        "Internal Test Owner",
-        "SEED_OWNER_PASSWORD",
-        "InternalTest-Owner-2026!",
-    ),
-    (
-        MembershipRole.MANAGER,
-        "manager",
-        "Internal Test Manager",
-        "SEED_MANAGER_PASSWORD",
-        "InternalTest-Manager-2026!",
-    ),
-    (
-        MembershipRole.OPERATOR,
-        "operator",
-        "Internal Test Operator",
-        "SEED_OPERATOR_PASSWORD",
-        "InternalTest-Operator-2026!",
-    ),
+# Role -> (email local-part, display name, required env-var name). Every
+# password comes EXCLUSIVELY from the environment - see
+# `_require_password` below. There is deliberately no source/committed
+# fallback literal of any kind (Codex repair finding, MED-008 repair
+# cycle): a committed "safe synthetic default" is still a committed
+# credential, which this task's own security policy forbids.
+_ROLE_ACCOUNTS: list[tuple[MembershipRole, str, str, str]] = [
+    (MembershipRole.OWNER, "owner", "Internal Test Owner", "SEED_OWNER_PASSWORD"),
+    (MembershipRole.MANAGER, "manager", "Internal Test Manager", "SEED_MANAGER_PASSWORD"),
+    (MembershipRole.OPERATOR, "operator", "Internal Test Operator", "SEED_OPERATOR_PASSWORD"),
     (
         MembershipRole.CONTENT_EDITOR,
         "content-editor",
         "Internal Test Content Editor",
         "SEED_CONTENT_EDITOR_PASSWORD",
-        "InternalTest-ContentEditor-2026!",
     ),
-    (
-        MembershipRole.AUDITOR,
-        "auditor",
-        "Internal Test Auditor",
-        "SEED_AUDITOR_PASSWORD",
-        "InternalTest-Auditor-2026!",
-    ),
+    (MembershipRole.AUDITOR, "auditor", "Internal Test Auditor", "SEED_AUDITOR_PASSWORD"),
 ]
+ISOLATION_OWNER_PASSWORD_ENV_VAR = "SEED_ISOLATION_OWNER_PASSWORD"
+
+# Obvious non-working placeholder tokens a template file might contain
+# (e.g. `.env.test-environment.example`) - a value left as one of these
+# must be rejected exactly like a missing variable, never silently
+# accepted as "the operator's real synthetic password". Compared
+# case-insensitively after stripping whitespace.
+_PLACEHOLDER_MARKERS = frozenset(
+    {"set_me", "set-me", "change_me", "change-me", "changeme", "todo", "replace_me", "replace-me"}
+)
 
 
 class SeedRefusedError(RuntimeError):
@@ -111,6 +99,45 @@ def _require_seed_allowed(settings: Settings) -> None:
             f"(got environment={settings.environment!r}, "
             f"seed_enabled={settings.seed_enabled!r})."
         )
+
+
+def _require_password(env_var: str) -> str:
+    """Reads and validates a required password from the environment -
+    NEVER a committed fallback. Raises `SeedRefusedError` naming the
+    missing/invalid variable, but never echoing its value, for: missing;
+    empty/whitespace-only; an obvious placeholder marker; or a value
+    that fails the same password policy every real account password
+    must satisfy (see app.core.passwords.validate_password_policy).
+    Called before any DB mutation begins (see `seed()`)."""
+    raw = os.environ.get(env_var)
+    if raw is None or not raw.strip():
+        raise SeedRefusedError(
+            f"Missing required environment variable: {env_var}. Set it before running the seed "
+            "- see docs/internal-testing.md."
+        )
+    value = raw.strip()
+    if value.lower() in _PLACEHOLDER_MARKERS:
+        raise SeedRefusedError(
+            f"{env_var} is still set to a placeholder value - set a real synthetic password "
+            "before running the seed."
+        )
+    try:
+        validate_password_policy(value)
+    except InvalidPasswordError as exc:
+        raise SeedRefusedError(f"{env_var} does not satisfy the password policy: {exc}") from exc
+    return value
+
+
+def _load_required_passwords() -> dict[str, str]:
+    """Validates and returns EVERY required password up front, before any
+    DB mutation begins - a single missing/invalid variable refuses the
+    entire seed run with zero partial mutation, never partway through
+    account creation."""
+    passwords = {env_var: _require_password(env_var) for _, _, _, env_var in _ROLE_ACCOUNTS}
+    passwords[ISOLATION_OWNER_PASSWORD_ENV_VAR] = _require_password(
+        ISOLATION_OWNER_PASSWORD_ENV_VAR
+    )
+    return passwords
 
 
 def _make_account(db: Session, *, email: str, display_name: str, password: str) -> UserAccount:
@@ -137,7 +164,7 @@ def _membership(
     return membership
 
 
-def _seed_primary_tenant(db: Session) -> dict[str, Any]:
+def _seed_primary_tenant(db: Session, passwords: dict[str, str]) -> dict[str, Any]:
     tenant = Tenant(
         name="Internal Test Clinic",
         slug=PRIMARY_TENANT_SLUG,
@@ -147,8 +174,8 @@ def _seed_primary_tenant(db: Session) -> dict[str, Any]:
     db.flush()
 
     accounts: dict[str, UserAccount] = {}
-    for role, local_part, display_name, env_var, default_password in _ROLE_ACCOUNTS:
-        password = os.environ.get(env_var, default_password)
+    for role, local_part, display_name, env_var in _ROLE_ACCOUNTS:
+        password = passwords[env_var]
         account = _make_account(
             db,
             email=f"{local_part}@internal-test.example.test",
@@ -338,7 +365,7 @@ def _seed_primary_tenant(db: Session) -> dict[str, Any]:
     }
 
 
-def _seed_isolation_tenant(db: Session) -> dict[str, Any]:
+def _seed_isolation_tenant(db: Session, passwords: dict[str, str]) -> dict[str, Any]:
     """A SECOND tenant used exclusively by the tenant-isolation E2E
     scenario - never referenced by any other scenario, so a leak would
     be unambiguous (see tasks/current/task.md "Seed tenants")."""
@@ -350,7 +377,7 @@ def _seed_isolation_tenant(db: Session) -> dict[str, Any]:
     db.add(tenant)
     db.flush()
 
-    password = os.environ.get("SEED_ISOLATION_OWNER_PASSWORD", "InternalTest-IsolationOwner-2026!")
+    password = passwords[ISOLATION_OWNER_PASSWORD_ENV_VAR]
     account = _make_account(
         db,
         email="isolation-owner@internal-test.example.test",
@@ -462,9 +489,14 @@ def seed(db: Session, settings: Settings | None = None) -> dict[str, Any]:
         logger.info("Internal test seed data already present - skipping (idempotent no-op).")
         return {"status": "already_seeded", "tenant_slug": PRIMARY_TENANT_SLUG}
 
+    # Validates EVERY required password before opening any write - a
+    # missing/invalid variable refuses the whole run with zero partial
+    # mutation (see `_load_required_passwords`/`_require_password`).
+    passwords = _load_required_passwords()
+
     try:
-        primary_summary = _seed_primary_tenant(db)
-        isolation_summary = _seed_isolation_tenant(db)
+        primary_summary = _seed_primary_tenant(db, passwords)
+        isolation_summary = _seed_isolation_tenant(db, passwords)
         db.commit()
     except Exception:
         db.rollback()

@@ -72,6 +72,17 @@ services:
       PATIENT_IDENTIFIER_ENCRYPTION_KEY: ${PATIENT_IDENTIFIER_ENCRYPTION_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
       PATIENT_IDENTIFIER_LOOKUP_HMAC_KEY: ${PATIENT_IDENTIFIER_LOOKUP_HMAC_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
       NOTIFICATION_DESTINATION_LOOKUP_HMAC_KEY: ${NOTIFICATION_DESTINATION_LOOKUP_HMAC_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+      # REQUIRED, no default anywhere in this file or in application
+      # source (Codex repair finding, MED-008 repair cycle) - Compose
+      # itself refuses to start this service if any is unset, naming
+      # exactly which one. Set these in your own shell/.env.test-
+      # environment (gitignored - see .gitignore), never here.
+      SEED_OWNER_PASSWORD: ${SEED_OWNER_PASSWORD:?SEED_OWNER_PASSWORD is required - see docs/internal-testing.md}
+      SEED_MANAGER_PASSWORD: ${SEED_MANAGER_PASSWORD:?SEED_MANAGER_PASSWORD is required - see docs/internal-testing.md}
+      SEED_OPERATOR_PASSWORD: ${SEED_OPERATOR_PASSWORD:?SEED_OPERATOR_PASSWORD is required - see docs/internal-testing.md}
+      SEED_CONTENT_EDITOR_PASSWORD: ${SEED_CONTENT_EDITOR_PASSWORD:?SEED_CONTENT_EDITOR_PASSWORD is required - see docs/internal-testing.md}
+      SEED_AUDITOR_PASSWORD: ${SEED_AUDITOR_PASSWORD:?SEED_AUDITOR_PASSWORD is required - see docs/internal-testing.md}
+      SEED_ISOLATION_OWNER_PASSWORD: ${SEED_ISOLATION_OWNER_PASSWORD:?SEED_ISOLATION_OWNER_PASSWORD is required - see docs/internal-testing.md}
     depends_on:
       migration-runner:
         condition: service_completed_successfully

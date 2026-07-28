@@ -15,6 +15,8 @@ from app.models.notification_message import MessageStatus, NotificationMessage
 from app.models.tenant import Tenant
 from app.models.user_account import UserAccount
 from app.seed import (
+    _ROLE_ACCOUNTS,
+    ISOLATION_OWNER_PASSWORD_ENV_VAR,
     ISOLATION_TENANT_SLUG,
     PRIMARY_TENANT_SLUG,
     SeedRefusedError,
@@ -22,6 +24,24 @@ from app.seed import (
 )
 
 pytestmark = pytest.mark.integration
+
+# Every required password env var, with a synthetic, test-only value -
+# these live ONLY in this test module (never a source/committed
+# fallback inside app.seed itself - see the MED-008 repair cycle that
+# removed the committed defaults this file used to rely on implicitly).
+_TEST_PASSWORDS = {
+    env_var: f"Synthetic-Test-Only-{env_var}!" for _, _, _, env_var in _ROLE_ACCOUNTS
+}
+_TEST_PASSWORDS[ISOLATION_OWNER_PASSWORD_ENV_VAR] = "Synthetic-Test-Only-Isolation-Owner!"
+
+
+@pytest.fixture(autouse=True)
+def _seed_passwords(monkeypatch):
+    """Every seed integration test in this file runs with all required
+    password variables injected via the environment - never a committed
+    fallback (see app.seed._require_password)."""
+    for env_var, value in _TEST_PASSWORDS.items():
+        monkeypatch.setenv(env_var, value)
 
 
 def _test_settings(**overrides: object) -> Settings:
@@ -146,3 +166,61 @@ def test_seed_uses_no_real_pii_patterns(db_session):
     seed(db_session, _test_settings())
     for account in db_session.query(UserAccount).all():
         assert account.normalized_email.endswith(".example.test")
+
+
+def test_seed_refuses_when_a_password_variable_is_missing(db_session, monkeypatch):
+    """Codex repair (MED-008 repair cycle): every required password must
+    come exclusively from the environment - a missing variable refuses
+    the ENTIRE run with zero partial mutation, never a committed
+    fallback silently filling the gap."""
+    monkeypatch.delenv("SEED_MANAGER_PASSWORD", raising=False)
+    with pytest.raises(SeedRefusedError, match="SEED_MANAGER_PASSWORD"):
+        seed(db_session, _test_settings())
+    assert db_session.query(Tenant).filter(Tenant.slug == PRIMARY_TENANT_SLUG).first() is None
+    assert db_session.query(UserAccount).count() == 0
+
+
+def test_seed_refuses_when_a_password_variable_is_empty(db_session, monkeypatch):
+    monkeypatch.setenv("SEED_OWNER_PASSWORD", "")
+    with pytest.raises(SeedRefusedError, match="SEED_OWNER_PASSWORD"):
+        seed(db_session, _test_settings())
+    assert db_session.query(Tenant).filter(Tenant.slug == PRIMARY_TENANT_SLUG).first() is None
+
+
+def test_seed_refuses_when_a_password_variable_is_whitespace_only(db_session, monkeypatch):
+    monkeypatch.setenv("SEED_AUDITOR_PASSWORD", "   ")
+    with pytest.raises(SeedRefusedError, match="SEED_AUDITOR_PASSWORD"):
+        seed(db_session, _test_settings())
+    assert db_session.query(UserAccount).count() == 0
+
+
+@pytest.mark.parametrize("placeholder", ["SET_ME", "change_me", "CHANGEME", "  set-me  "])
+def test_seed_refuses_placeholder_password_values(db_session, monkeypatch, placeholder):
+    monkeypatch.setenv("SEED_OPERATOR_PASSWORD", placeholder)
+    with pytest.raises(SeedRefusedError, match="SEED_OPERATOR_PASSWORD"):
+        seed(db_session, _test_settings())
+    assert db_session.query(Tenant).filter(Tenant.slug == PRIMARY_TENANT_SLUG).first() is None
+
+
+def test_seed_refuses_a_password_that_violates_policy(db_session, monkeypatch):
+    """Too short - below app.core.passwords.PASSWORD_MIN_LENGTH."""
+    monkeypatch.setenv("SEED_CONTENT_EDITOR_PASSWORD", "short")
+    with pytest.raises(SeedRefusedError, match="SEED_CONTENT_EDITOR_PASSWORD"):
+        seed(db_session, _test_settings())
+    assert db_session.query(Tenant).filter(Tenant.slug == PRIMARY_TENANT_SLUG).first() is None
+
+
+def test_seed_error_never_echoes_the_rejected_password_value(db_session, monkeypatch):
+    secret_marker = "S3cr3t-Value-That-Must-Never-Appear"
+    monkeypatch.setenv("SEED_OWNER_PASSWORD", secret_marker[:5])  # fails length policy
+    with pytest.raises(SeedRefusedError) as exc_info:
+        seed(db_session, _test_settings())
+    assert secret_marker[:5] not in str(exc_info.value)
+
+
+def test_seed_password_validation_happens_before_production_refusal_is_bypassed(db_session):
+    """Environment/seed_enabled gating still fires first, regardless of
+    password state - production refusal is never weaker than before."""
+    settings = Settings(environment="production", seed_enabled=False)
+    with pytest.raises(SeedRefusedError, match="environment"):
+        seed(db_session, settings)

@@ -4,7 +4,10 @@
 # - it only ever talks to the running HTTP endpoints of the internal test
 # stack, using a seeded synthetic test account.
 #
-# Usage:
+# Usage (SEED_OWNER_PASSWORD is REQUIRED - the seeded owner account's
+# password, set the same way it was supplied to `python -m app.seed`;
+# there is no committed fallback value):
+#   $env:SEED_OWNER_PASSWORD = "<the-password-you-seeded-with>"
 #   pwsh -NoProfile -File .ai-workflow/scripts/run-smoke-test.ps1
 #   pwsh -NoProfile -File .ai-workflow/scripts/run-smoke-test.ps1 -BackendUrl http://localhost:8000 -FrontendUrl http://localhost:3000
 #
@@ -20,13 +23,22 @@ param(
     [string]$BackendUrl = "http://127.0.0.1:8000",
     [string]$FrontendUrl = "http://127.0.0.1:3000",
     [string]$OwnerEmail = "owner@internal-test.example.test",
-    [string]$OwnerPassword = $(if ($env:SEED_OWNER_PASSWORD) { $env:SEED_OWNER_PASSWORD } else { "InternalTest-Owner-2026!" }),
     [int]$TimeoutSeconds = 10
 )
 
 $ErrorActionPreference = "Stop"
 $stepNumber = 0
 $failed = $false
+
+# The seeded owner password comes EXCLUSIVELY from the environment -
+# never a committed fallback literal (Codex repair finding, MED-008
+# repair cycle). Fails fast, before any HTTP call, naming only the
+# missing variable - never its value.
+if ([string]::IsNullOrWhiteSpace($env:SEED_OWNER_PASSWORD)) {
+    Write-Host "SEED_OWNER_PASSWORD is not set. Set it to the seeded owner account's password before running this script (see docs/internal-testing.md)." -ForegroundColor Red
+    exit 1
+}
+$OwnerPassword = $env:SEED_OWNER_PASSWORD
 
 function Test-Step {
     param(
