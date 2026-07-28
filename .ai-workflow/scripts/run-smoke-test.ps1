@@ -6,10 +6,14 @@
 #
 # Usage (SEED_OWNER_PASSWORD is REQUIRED - the seeded owner account's
 # password, set the same way it was supplied to `python -m app.seed`;
-# there is no committed fallback value):
+# there is no committed fallback value). Read from your own shell export
+# OR from `.env.test-environment` (MED-008 repair cycle, Codex tooling
+# finding - see `Import-TestEnvFile` in lib/EnvFile.ps1: an already-
+# exported shell value always wins over the file):
 #   $env:SEED_OWNER_PASSWORD = "<the-password-you-seeded-with>"
 #   pwsh -NoProfile -File .ai-workflow/scripts/run-smoke-test.ps1
 #   pwsh -NoProfile -File .ai-workflow/scripts/run-smoke-test.ps1 -BackendUrl http://localhost:8000 -FrontendUrl http://localhost:3000
+#   pwsh -NoProfile -File .ai-workflow/scripts/run-smoke-test.ps1 -EnvFile .env.test-environment
 #
 # Exit code is non-zero on the first failing step. Never dumps cookies,
 # passwords, or response bodies that could contain PII - only concise
@@ -19,16 +23,28 @@ param(
     # 127.0.0.1, never "localhost" - some Windows/PowerShell HttpClient
     # configurations resolve "localhost" to ::1 first and stall against
     # an IPv4-only published Docker port, even though curl/the browser
-    # resolve it fine.
+    # resolve it fine. This is unrelated to (and does not need) the
+    # localhost-only canonical hostname Playwright's browser session
+    # requires (see frontend/playwright.config.ts) - a plain
+    # Invoke-RestMethod call has no SameSite-cookie cross-site concept.
     [string]$BackendUrl = "http://127.0.0.1:8000",
     [string]$FrontendUrl = "http://127.0.0.1:3000",
     [string]$OwnerEmail = "owner@internal-test.example.test",
-    [int]$TimeoutSeconds = 10
+    [int]$TimeoutSeconds = 10,
+    [string]$EnvFile = ".env.test-environment"
 )
 
 $ErrorActionPreference = "Stop"
 $stepNumber = 0
 $failed = $false
+
+# Optional: fills in any of the required variables (below) that are not
+# already set in this process's own environment, from `.env.test-
+# environment` if present - a silent no-op if the file does not exist
+# (an already-exported shell value is never overwritten either way, and
+# the check right after this still fails safely if nothing provided it).
+. (Join-Path $PSScriptRoot "lib\EnvFile.ps1")
+[void](Import-TestEnvFile -Path $EnvFile)
 
 # The seeded owner password comes EXCLUSIVELY from the environment -
 # never a committed fallback literal (Codex repair finding, MED-008

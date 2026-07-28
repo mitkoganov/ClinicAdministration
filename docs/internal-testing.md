@@ -18,6 +18,19 @@ Copy `.env.test-environment.example` to `.env.test-environment` and set
 "Setting test-account credentials" below. Never commit the copied file
 (it is gitignored).
 
+**Every command below passes `--env-file .env.test-environment` to
+`docker compose` explicitly** (MED-008 repair cycle, Codex tooling
+finding: Docker Compose only auto-loads a plain `.env`, never a
+differently-named file — a prior version of this guide told you to
+create `.env.test-environment` but no shown command actually read it,
+so following the guide exactly left every value silently unset). Every
+script below (`run-reset-test-environment.ps1`,
+`run-backup-test-environment.ps1`, `run-restore-test-environment.ps1`)
+also accepts its own `-EnvFile <path>` parameter (default
+`.env.test-environment`) and refuses outright, before touching anything,
+if the resolved file does not exist. Never use the real `.env` for this
+environment.
+
 ## Setting test-account credentials
 
 Every seeded account's password comes **exclusively** from an
@@ -58,12 +71,17 @@ reads them outside this environment.
 
 ## Startup
 
-From the repository root, with the six `SEED_*_PASSWORD` variables set
-in your shell (or loaded from your own `.env.test-environment`):
+From the repository root, with `.env.test-environment` created and every
+`SEED_*_PASSWORD` filled in (see above):
 
 ```
-docker compose -f docker-compose.yml -f docker-compose.test-env.yml --profile worker up --build
+docker compose --env-file .env.test-environment -f docker-compose.yml -f docker-compose.test-env.yml --profile worker up --build
 ```
+
+If you instead prefer to export the six `SEED_*_PASSWORD` variables in
+your own shell (never committed either way), that still works —
+`--env-file` values never override an already-exported shell variable
+for the same name, Compose's own documented precedence.
 
 The `--profile worker` flag is required — the notification worker is
 opt-in at the Compose level (a base-file convention this overlay
@@ -80,13 +98,13 @@ Open **http://localhost:3000**.
 
 ## Seeding synthetic data
 
-The environment starts with an empty (but migrated) database. With the
-six `SEED_*_PASSWORD` variables set (see above — Compose itself refuses
-to start this service and names the missing variable if any are unset),
+The environment starts with an empty (but migrated) database. With
+`.env.test-environment` filled in (see above — Compose itself refuses to
+start this service and names the missing variable if any are unset),
 seed it explicitly:
 
 ```
-docker compose -f docker-compose.yml -f docker-compose.test-env.yml --profile seed run --rm seed
+docker compose --env-file .env.test-environment -f docker-compose.yml -f docker-compose.test-env.yml --profile seed run --rm seed
 ```
 
 This is idempotent — running it again when data already exists is a
@@ -132,12 +150,16 @@ sent:
 ## Smoke test
 
 A fast, one-command health check after startup. Requires
-`SEED_OWNER_PASSWORD` to be set (the script fails fast, before any HTTP
-call, naming only the variable if it is not):
+`SEED_OWNER_PASSWORD` to be set — either already exported in your shell,
+or loaded from `.env.test-environment` (the script loads that file
+automatically if present, filling in only variables not already
+exported; MED-008 repair cycle, Codex tooling finding). Fails fast,
+before any HTTP call, naming only the variable if it is still not set
+either way:
 
 ```
-$env:SEED_OWNER_PASSWORD = "<your synthetic owner password>"
 pwsh -NoProfile -File .ai-workflow/scripts/run-smoke-test.ps1
+pwsh -NoProfile -File .ai-workflow/scripts/run-smoke-test.ps1 -EnvFile .env.test-environment
 ```
 
 Checks frontend reachability, backend `/health`/`/ready`, migration
@@ -147,15 +169,25 @@ settings reads, and logout. Exits non-zero on the first failing step.
 ## End-to-end tests (Playwright)
 
 All six `SEED_*_PASSWORD` variables must be set in the environment the
-Playwright process runs in (`frontend/e2e/accounts.ts` fails
-deterministically at load time, naming the first missing variable, if
-any are absent):
+Playwright process runs in — either already exported, or loaded
+automatically from the repository root's `.env.test-environment` if
+present (`frontend/playwright.config.ts` loads it before any test file
+runs; MED-008 repair cycle, Codex tooling finding). `frontend/e2e/
+accounts.ts` still fails deterministically at load time, naming the
+first missing variable, if any are absent either way:
 
 ```
 cd frontend
 npm run e2e:install   # one-time browser binary download
 npm run e2e           # requires the stack to already be running and seeded
 ```
+
+The suite's default URLs are `http://localhost:3000` (frontend) and
+`http://localhost:8000` (backend) — always **`localhost`**, never
+`127.0.0.1`, for either one. A browser treats those as different sites
+for cookie purposes, so a login session established against one is
+silently not sent on a request against the other; keep any override of
+`PLAYWRIGHT_BASE_URL`/`PLAYWRIGHT_BACKEND_URL` on the same hostname.
 
 Covers the core OWNER flow, role-boundary enforcement (backend-checked,
 not just hidden buttons), tenant isolation, and CSRF/session rejection.
@@ -164,7 +196,7 @@ See `frontend/e2e/`.
 ## Stopping / restarting / persistence
 
 ```
-docker compose -f docker-compose.yml -f docker-compose.test-env.yml --profile worker down
+docker compose --env-file .env.test-environment -f docker-compose.yml -f docker-compose.test-env.yml --profile worker down
 ```
 
 stops the stack **without** removing the Postgres volume — your seeded
@@ -184,7 +216,10 @@ pwsh -NoProfile -File .ai-workflow/scripts/run-reset-test-environment.ps1 -Confi
 proceeds. This removes **only** the internal test environment's own
 named Postgres volume — never your local development database, never
 the disposable integration-test database. See the script's own header
-comment for the exact safety guards.
+comment for the exact safety guards. Like every other Compose-invoking
+script here, it accepts `-EnvFile <path>` (default
+`.env.test-environment`) and refuses outright if the file does not
+exist.
 
 ## Backup / restore
 
@@ -192,6 +227,8 @@ comment for the exact safety guards.
 pwsh -NoProfile -File .ai-workflow/scripts/run-backup-test-environment.ps1
 pwsh -NoProfile -File .ai-workflow/scripts/run-restore-test-environment.ps1 -BackupFile <path> -ConfirmRestore
 ```
+
+Both also accept `-EnvFile <path>` (default `.env.test-environment`).
 
 Backups are written to `.internal-test-backups/` (gitignored). Restore
 requires `-ConfirmRestore` and verifies the migration head via `/ready`

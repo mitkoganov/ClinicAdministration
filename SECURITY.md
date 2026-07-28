@@ -654,6 +654,22 @@ begins.
   implemented (MED-002 through MED-007) and unchanged by this task -
   MED-008 only proves them end-to-end through a real browser session
   rather than adding new authorization logic.
+* **Threat: a documented setup flow that silently does not do what the
+  docs say (Codex repair finding, MED-008 repair cycle).** The guide told
+  operators to create `.env.test-environment`, but no Compose invocation
+  in any script or doc actually passed `--env-file` to read it - Docker
+  Compose only auto-loads a plain `.env`. Fixed by wiring
+  `--env-file <path>` (default `.env.test-environment`, an `-EnvFile`
+  parameter on every Compose-invoking script) into every documented and
+  scripted invocation; each such script now refuses outright, before
+  touching anything, if the resolved file does not exist. A safe,
+  read-only, non-evaluating parser (`.ai-workflow/scripts/lib/EnvFile.
+  ps1`'s `Import-TestEnvFile`, and `frontend/e2e/load-test-env-file.ts`'s
+  `loadTestEnvFileIfPresent`) fills in the same file's values for the two
+  processes that talk to the running stack directly rather than through
+  Compose (the smoke test, and Playwright) - neither ever logs a value,
+  neither ever overwrites a variable already exported in the calling
+  shell, and both are a silent no-op when the file is absent.
 
 ## Logging
 

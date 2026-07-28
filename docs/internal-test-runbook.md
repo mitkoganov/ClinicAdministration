@@ -20,8 +20,17 @@ diagnoses failures, recovers it).
 Startup command (see `docs/internal-testing.md` for the full sequence):
 
 ```
-docker compose -f docker-compose.yml -f docker-compose.test-env.yml --profile worker up --build
+docker compose --env-file .env.test-environment -f docker-compose.yml -f docker-compose.test-env.yml --profile worker up --build
 ```
+
+`--env-file .env.test-environment` is required on every Compose
+invocation below (MED-008 repair cycle, Codex tooling finding) — Docker
+Compose only auto-loads a plain `.env`, never this differently-named
+file. If a Compose command below fails with "required variable ... is
+missing a value", the most common cause is either (a) `.env.test-
+environment` does not exist yet (copy it from `.env.test-environment.
+example` and fill in every `SEED_*_PASSWORD`), or (b) `--env-file` was
+left off the command actually run.
 
 ## Health diagnosis
 
@@ -70,6 +79,19 @@ Fix by updating `docker-compose.test-env.yml`'s (or
 `.env.test-environment`'s) `CORS_ALLOWED_ORIGINS` to include the exact
 origin you are using, then `docker compose ... up -d backend`.
 
+**Playwright login succeeds but every subsequent request 401s** (MED-008
+repair cycle, Codex finding) — same root cause as the CORS failure
+above, one level deeper: even with the right CORS origin, a browser
+treats `localhost` and `127.0.0.1` as different SITES for **SameSite**
+cookie purposes, not just different origins. If the page is opened at
+`http://127.0.0.1:3000` while the backend is reached at
+`http://localhost:8000` (or vice versa), the session cookie set at
+login is silently never sent on the next request. Always use
+`localhost` for both — this is now the default for
+`frontend/playwright.config.ts`'s `baseURL` and `frontend/e2e/
+accounts.ts`'s `BACKEND_URL`; never override only one of the two to
+`127.0.0.1`.
+
 **Database persistence** — the `postgres` service in this overlay uses
 the named volume `postgres-test-env-data` (see `docker-compose.test-env.yml`),
 never the plain developer `postgres-data` volume. `docker compose ...
@@ -80,7 +102,7 @@ guarded `run-reset-test-environment.ps1` remove it.
 directly — use the seed/reset/restore tooling for mutations):
 
 ```
-docker compose -f docker-compose.yml -f docker-compose.test-env.yml exec postgres psql -U clinic -d clinic_admin
+docker compose --env-file .env.test-environment -f docker-compose.yml -f docker-compose.test-env.yml exec postgres psql -U clinic -d clinic_admin
 ```
 
 ## Backup / restore / reset
@@ -112,7 +134,7 @@ severity defect — stop and report it (see `docs/internal-testing.md` →
 ## Safe shutdown
 
 ```
-docker compose -f docker-compose.yml -f docker-compose.test-env.yml --profile worker down
+docker compose --env-file .env.test-environment -f docker-compose.yml -f docker-compose.test-env.yml --profile worker down
 ```
 
 Finishes in-flight requests, stops all containers, preserves the named

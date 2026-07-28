@@ -16,17 +16,33 @@
 # Usage:
 #   pwsh -NoProfile -File .ai-workflow/scripts/run-reset-test-environment.ps1 -ConfirmReset
 #   pwsh -NoProfile -File .ai-workflow/scripts/run-reset-test-environment.ps1 -ConfirmReset -Seed
+#   pwsh -NoProfile -File .ai-workflow/scripts/run-reset-test-environment.ps1 -ConfirmReset -Seed -EnvFile .env.test-environment
+#
+# -EnvFile (MED-008 repair cycle, Codex tooling finding): every Compose
+# invocation below is wired to Compose's own native `--env-file` flag -
+# `.env.test-environment` is NOT auto-loaded by Docker Compose (unlike a
+# plain `.env`), so a missing/unwired --env-file was the actual defect a
+# prior repair cycle's Codex review caught: this script (and every other
+# Compose-invoking script in this repository) refuses outright, before
+# starting anything, if the resolved path does not exist - never a silent
+# fall-through to whatever happens to already be exported in the shell.
 
 param(
     [switch]$ConfirmReset,
-    [switch]$Seed
+    [switch]$Seed,
+    [string]$EnvFile = ".env.test-environment"
 )
 
 $ErrorActionPreference = "Stop"
 
+if (-not (Test-Path -LiteralPath $EnvFile)) {
+    Write-Host "Refusing to proceed: env file '$EnvFile' does not exist. Copy .env.test-environment.example to $EnvFile and fill in every required value first - see docs/internal-testing.md." -ForegroundColor Red
+    exit 1
+}
+
 $expectedProjectName = "clinic-admin-platform"
 $expectedVolumeName = "$expectedProjectName`_postgres-test-env-data"
-$composeArgs = @("-f", "docker-compose.yml", "-f", "docker-compose.test-env.yml")
+$composeArgs = @("--env-file", $EnvFile, "-f", "docker-compose.yml", "-f", "docker-compose.test-env.yml")
 
 if (-not $ConfirmReset) {
     Write-Host "Refusing to reset: -ConfirmReset was not passed. This is a DESTRUCTIVE, explicit-opt-in-only operation." -ForegroundColor Red

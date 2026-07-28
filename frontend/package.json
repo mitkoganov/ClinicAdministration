@@ -19,6 +19,7 @@
     "check:notifications-policy": "node scripts/check-notifications-policy.ts",
     "check:internal-test-environment-policy": "node scripts/check-internal-test-environment-policy.ts",
     "check:e2e-credential-policy": "node scripts/check-e2e-credential-policy.ts",
+    "check:test-env-hostname-and-envfile-policy": "node scripts/check-test-env-hostname-and-envfile-policy.ts",
     "e2e": "playwright test",
     "e2e:install": "playwright install --with-deps chromium"
   },

@@ -36,7 +36,10 @@ export function requirePassword(envVar: string): string {
   return value;
 }
 
-export const BACKEND_URL = process.env.PLAYWRIGHT_BACKEND_URL ?? "http://127.0.0.1:8000";
+// "localhost", never "127.0.0.1" - must match playwright.config.ts's
+// baseURL hostname exactly (see its own comment for why: a browser
+// treats them as different SITES for SameSite cookie purposes).
+export const BACKEND_URL = process.env.PLAYWRIGHT_BACKEND_URL ?? "http://localhost:8000";
 
 export const ACCOUNTS = {
   owner: {

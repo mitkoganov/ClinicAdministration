@@ -16,15 +16,27 @@
 #
 # Usage:
 #   pwsh -NoProfile -File .ai-workflow/scripts/run-backup-test-environment.ps1
+#   pwsh -NoProfile -File .ai-workflow/scripts/run-backup-test-environment.ps1 -EnvFile .env.test-environment
+#
+# -EnvFile (MED-008 repair cycle, Codex tooling finding): wired to
+# Compose's own native `--env-file` flag - see run-reset-test-
+# environment.ps1's header comment for the full rationale.
 
 param(
     [string]$OutputDirectory = ".internal-test-backups",
     [string]$PostgresUser = "clinic",
-    [string]$PostgresDb = "clinic_admin"
+    [string]$PostgresDb = "clinic_admin",
+    [string]$EnvFile = ".env.test-environment"
 )
 
 $ErrorActionPreference = "Stop"
-$composeArgs = @("-f", "docker-compose.yml", "-f", "docker-compose.test-env.yml")
+
+if (-not (Test-Path -LiteralPath $EnvFile)) {
+    Write-Host "Refusing to proceed: env file '$EnvFile' does not exist. Copy .env.test-environment.example to $EnvFile and fill in every required value first - see docs/internal-testing.md." -ForegroundColor Red
+    exit 1
+}
+
+$composeArgs = @("--env-file", $EnvFile, "-f", "docker-compose.yml", "-f", "docker-compose.test-env.yml")
 
 if (-not (Test-Path $OutputDirectory)) {
     New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null

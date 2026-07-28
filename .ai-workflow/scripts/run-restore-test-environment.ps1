@@ -8,17 +8,30 @@
 # Usage:
 #   pwsh -NoProfile -File .ai-workflow/scripts/run-restore-test-environment.ps1 `
 #       -BackupFile .internal-test-backups/internal-test-backup-20260101T000000Z.sql -ConfirmRestore
+#   pwsh -NoProfile -File .ai-workflow/scripts/run-restore-test-environment.ps1 `
+#       -BackupFile <path> -ConfirmRestore -EnvFile .env.test-environment
+#
+# -EnvFile (MED-008 repair cycle, Codex tooling finding): wired to
+# Compose's own native `--env-file` flag - see run-reset-test-
+# environment.ps1's header comment for the full rationale.
 
 param(
     [Parameter(Mandatory = $true)]
     [string]$BackupFile,
     [switch]$ConfirmRestore,
     [string]$PostgresUser = "clinic",
-    [string]$PostgresDb = "clinic_admin"
+    [string]$PostgresDb = "clinic_admin",
+    [string]$EnvFile = ".env.test-environment"
 )
 
 $ErrorActionPreference = "Stop"
-$composeArgs = @("-f", "docker-compose.yml", "-f", "docker-compose.test-env.yml")
+
+if (-not (Test-Path -LiteralPath $EnvFile)) {
+    Write-Host "Refusing to proceed: env file '$EnvFile' does not exist. Copy .env.test-environment.example to $EnvFile and fill in every required value first - see docs/internal-testing.md." -ForegroundColor Red
+    exit 1
+}
+
+$composeArgs = @("--env-file", $EnvFile, "-f", "docker-compose.yml", "-f", "docker-compose.test-env.yml")
 $expectedProjectName = "clinic-admin-platform"
 
 if (-not (Test-Path $BackupFile)) {
