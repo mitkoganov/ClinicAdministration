@@ -1138,6 +1138,78 @@ excluding `AUDITOR` for the identical reason.
   (silently not re-enqueued) rather than crashing; a documented, narrow
   foundation-level edge case.
 
+## Internal test environment
+
+**[implemented — MED-008]** Turns the already-implemented MED-002
+through MED-007 foundations into a reproducible, browser-testable
+internal environment — never a production deployment (none exists).
+
+* **Topology**: `docker-compose.test-env.yml`, an overlay combined with
+  the base `docker-compose.yml` (never used alone; never changes the
+  plain `docker compose up` developer workflow). Same-origin-by-port
+  (frontend on `:3000`, backend on `:8000`) — no reverse proxy is added,
+  since it is not needed for this topology.
+* **Migration runner**: a dedicated one-shot service
+  (`alembic upgrade head`) that `backend`/`worker` depend on via
+  `service_completed_successfully` — neither ever starts against an
+  unmigrated schema. Exit non-zero on failure; never runs
+  `alembic downgrade`.
+* **Readiness**: `GET /ready` (see `app.api.health`) now also reports
+  `migration_up_to_date` (via `app.core.migration_status`, which derives
+  the application's own expected head from the Alembic script directory
+  itself — never a hand-copied value) alongside the existing database/
+  Redis/Qdrant checks. Never returns a connection string, credentials,
+  or a stack trace.
+* **Worker health**: a no-schema-change heartbeat
+  (`app.core.worker_heartbeat`) — a bare timestamp file the worker
+  touches once per claim cycle, read back by a Docker `HEALTHCHECK`
+  (`python -m app.worker_health`). A persisted heartbeat table remains
+  explicit future scope, only if this proves insufficient.
+* **Seed**: `python -m app.seed` (see `app.seed`) — deterministic,
+  idempotent, environment-gated (refuses outright outside
+  `development`/`test`) synthetic data: two tenants (one used
+  exclusively for tenant-isolation testing), a real MED-004
+  password-authenticated account per `MembershipRole` value, staff/
+  patients/appointments spanning every lifecycle status, and at least
+  one notification actually processed through the real dispatch/capture
+  code path. No real PII; every value uses the reserved
+  `example.test` domain or an obviously-synthetic identifier. Never a
+  public API endpoint.
+* **Environment configuration**: a new `environment=test` value,
+  distinct from `development` — `Settings._validate_cookie_security` now
+  accepts `session_cookie_secure=False` under `test` as well as
+  `development` (this environment runs over plain HTTP on `localhost` by
+  default, with no browser-trusted TLS certificate, but must still use
+  the REAL MED-004 login flow, not the development-identity bypass,
+  which stays gated to `environment=="development"` only).
+* **CORS**: `Settings.cors_allowed_origins` (explicit allowlist only,
+  never a wildcard, empty by default) plus `CORSMiddleware` in
+  `app.main`. This closed a genuine, previously-undiscovered gap: no
+  browser-based session had ever been exercised against this backend
+  before MED-008's end-to-end stabilization work, and a real browser
+  refuses a cross-origin cookie-authenticated request without an
+  explicit CORS allowlist alongside `allow_credentials=True`.
+* **Frontend**: an `INTERNAL TEST ENVIRONMENT` banner and a patient-
+  creation synthetic-data warning, both gated by an explicit
+  `NEXT_PUBLIC_ENVIRONMENT_NAME=test` build/runtime flag — never
+  inferred from `NODE_ENV`, since this environment intentionally runs
+  the frontend's production build.
+* **Verification**: a one-command smoke test
+  (`.ai-workflow/scripts/run-smoke-test.ps1`) and a small Playwright E2E
+  suite (`frontend/e2e/`) covering the core OWNER flow, role-boundary
+  enforcement (backend-checked, not merely hidden UI), tenant isolation,
+  and CSRF/session rejection.
+* **Operational tooling**: guarded reset
+  (`run-reset-test-environment.ps1`, requires `-ConfirmReset`, targets
+  only the environment's own named Postgres volume) and backup/restore
+  (`run-backup-test-environment.ps1`/`run-restore-test-environment.ps1`)
+  — see `docs/internal-testing.md` and `docs/internal-test-runbook.md`.
+* **Crash safety**: at-least-once external-delivery semantics (already
+  documented under "Appointment workflow and notifications") apply
+  unchanged here — this environment provides best-effort stale-delivery
+  suppression, never a stronger guarantee than the rest of the platform
+  already makes.
+
 ## Deterministic business services
 
 **[implemented — MED-005, partial]** `app.services.appointment_service`,

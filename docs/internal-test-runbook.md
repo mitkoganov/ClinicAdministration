@@ -1,0 +1,121 @@
+# Internal Test Environment — Operational Runbook (MED-008)
+
+Companion to `docs/internal-testing.md` (tester-facing). This document
+is for whoever operates the internal test environment (starts it,
+diagnoses failures, recovers it).
+
+## Service topology
+
+| Service | Role | Started by default? |
+|---|---|---|
+| `postgres` | Database — **distinct named volume** `postgres-test-env-data` from local dev | yes |
+| `redis` | Used only by login rate-limiting; fails open if unreachable | yes |
+| `qdrant` | Vector store dependency (readiness-checked, not otherwise used by this task) | yes |
+| `migration-runner` | One-shot: `alembic upgrade head`; gates backend/worker startup | yes (one-shot, exits) |
+| `backend` | FastAPI app, production command (no `--reload`) | yes |
+| `worker` | Notification worker, capture transport only | only with `--profile worker` |
+| `frontend` | Next.js production build | yes |
+| `seed` | One-shot: `python -m app.seed` | only with `--profile seed run --rm seed` |
+
+Startup command (see `docs/internal-testing.md` for the full sequence):
+
+```
+docker compose -f docker-compose.yml -f docker-compose.test-env.yml --profile worker up --build
+```
+
+## Health diagnosis
+
+- `GET http://localhost:8000/health` — liveness only. If this fails, the
+  backend process itself is down or unreachable.
+- `GET http://localhost:8000/ready` — checks database/Redis/Qdrant
+  connectivity AND migration head. A `"migration"` value of `"outdated"`
+  means the schema is not at `7c4a9f2e1d63` — check `migration-runner`'s
+  logs (`docker compose ... logs migration-runner`) for the actual
+  failure; it never runs `alembic downgrade`, so a failure there always
+  needs manual investigation, not an automatic rollback.
+- Worker health: `docker compose ... ps worker` shows its Docker
+  healthcheck status (`python -m app.worker_health`, checking a bare
+  timestamp heartbeat file — see `app.core.worker_heartbeat`). A
+  `unhealthy` worker with `backend` otherwise healthy usually means the
+  worker process crashed after startup — check
+  `docker compose ... logs worker`.
+- Frontend health: `docker compose ... ps frontend`, or `curl -f
+  http://localhost:3000/`.
+
+## Common failure recovery
+
+**Migration failure at startup** — `migration-runner` exits non-zero,
+backend/worker never start. Read its logs
+(`docker compose ... logs migration-runner`) for the Alembic error.
+Never manually run `alembic downgrade` against this database as a first
+response — investigate the actual migration error first (it is almost
+always a schema-state mismatch from a partially-applied prior attempt,
+in which case `run-reset-test-environment.ps1` is the safe recovery
+path, since this environment's data is synthetic and disposable).
+
+**Worker unhealthy** — check `docker compose ... logs worker` for an
+unhandled exception in the claim loop. The worker heartbeat file is
+written once per claim cycle (`app.core.worker_heartbeat.write_heartbeat`);
+a stale heartbeat with no corresponding log error usually means the
+container itself is wedged — restart it
+(`docker compose ... restart worker`).
+
+**Frontend failure** — check `docker compose ... logs frontend`. A
+"Failed to fetch" error visible in the browser (not the container logs)
+almost always means `CORS_ALLOWED_ORIGINS` on the `backend` service does
+not include the origin the browser is actually using (e.g. you opened
+`http://127.0.0.1:3000` but the allowlist only has
+`http://localhost:3000` — these are different origins to a browser).
+Fix by updating `docker-compose.test-env.yml`'s (or
+`.env.test-environment`'s) `CORS_ALLOWED_ORIGINS` to include the exact
+origin you are using, then `docker compose ... up -d backend`.
+
+**Database persistence** — the `postgres` service in this overlay uses
+the named volume `postgres-test-env-data` (see `docker-compose.test-env.yml`),
+never the plain developer `postgres-data` volume. `docker compose ...
+down` (without `-v`) preserves it; `docker compose ... down -v` or the
+guarded `run-reset-test-environment.ps1` remove it.
+
+**Inspecting the database directly** (read-only diagnosis, never write
+directly — use the seed/reset/restore tooling for mutations):
+
+```
+docker compose -f docker-compose.yml -f docker-compose.test-env.yml exec postgres psql -U clinic -d clinic_admin
+```
+
+## Backup / restore / reset
+
+See `docs/internal-testing.md` for the tester-facing commands. Key
+operational notes:
+
+- Backups are `pg_dump` output run **inside** the postgres container —
+  no credentials ever appear in this repository's scripts' own command
+  lines or logs.
+- Restore stops `backend`/`worker` first (to release their DB
+  connections before `DROP DATABASE`), then starts them back up and
+  verifies `/ready`'s `migration_up_to_date` before declaring success.
+- Reset requires the explicit `-ConfirmReset` flag and only ever targets
+  the exact named `postgres-test-env-data` volume — never a wildcard,
+  never `docker volume prune`.
+
+## Log inspection safety
+
+`docker compose ... logs <service>` is always safe to run and share —
+none of backend/worker/migration-runner/seed ever log: passwords,
+session cookies, CSRF tokens, encryption keys, raw patient identifiers,
+raw phone/email values, rendered notification bodies, or full database
+connection URLs (see `SECURITY.md` → "Internal test environment"). If
+you ever see one of those in a log line, that is itself a Blocker-
+severity defect — stop and report it (see `docs/internal-testing.md` →
+"Reporting a defect").
+
+## Safe shutdown
+
+```
+docker compose -f docker-compose.yml -f docker-compose.test-env.yml --profile worker down
+```
+
+Finishes in-flight requests, stops all containers, preserves the named
+Postgres volume. Add `-v` only if you deliberately want to also remove
+volumes (equivalent to what `run-reset-test-environment.ps1` does more
+safely, with explicit confirmation).

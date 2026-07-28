@@ -306,6 +306,26 @@ task configures, goes through a safe, non-network development transport.
    ARCHITECTURE.md's "Appointment workflow and notifications" → "Known
    limitations" for the full list.
 
+## Internal test environment (MED-008)
+
+A reproducible, browser-testable internal environment — distinct from
+both the plain local-development workflow above and any real production
+deployment (there is none). One command starts a fully migrated,
+seeded-on-request stack you can log into with a real account and click
+through:
+
+```
+docker compose -f docker-compose.yml -f docker-compose.test-env.yml --profile worker up --build
+docker compose -f docker-compose.yml -f docker-compose.test-env.yml --profile seed run --rm seed
+```
+
+See `docs/internal-testing.md` (tester guide: accounts, role matrix,
+smoke test, E2E tests, reset/backup/restore, acceptance checklist) and
+`docs/internal-test-runbook.md` (operational: health diagnosis, common
+failure recovery, log-inspection safety). No real patient data, no real
+email/SMS provider, and no production deployment are part of this
+environment.
+
 ## Running tests
 
 Tests are split into two pytest markers: unit tests (no database

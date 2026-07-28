@@ -581,6 +581,65 @@ begins.
   call), so this is forward-looking documentation for a future real
   provider, not an active gap today.
 
+## Internal test environment threat model (MED-008)
+
+* **Threat: real patient data entering the internal test environment.**
+  A visible `INTERNAL TEST ENVIRONMENT` banner (gated by an explicit
+  `NEXT_PUBLIC_ENVIRONMENT_NAME=test` flag, never inferred from
+  `NODE_ENV`) and a synthetic-data warning on the patient-creation form
+  reduce this risk; the seed data itself uses only the reserved
+  `example.test` domain and obviously-fake identifiers. This is a
+  process/UX control, not a backend validation rule — the backend does
+  not (and should not) reject a well-formed but real-looking phone
+  number, since it has no way to distinguish "real" from "realistic
+  synthetic" data.
+* **Threat: a real browser session being silently unable to
+  authenticate cross-origin.** Building this environment's end-to-end
+  test suite surfaced a genuine, previously-undiscovered gap: no
+  `CORSMiddleware` existed anywhere in this codebase, so a real browser
+  at the frontend's origin could not exchange the session cookie with
+  the backend's origin at all (different port = different origin to a
+  browser, even on the same host). Fixed with an explicit, allowlist-
+  only `Settings.cors_allowed_origins` (never a wildcard - required
+  alongside `allow_credentials=True` for the session cookie) - empty by
+  default, so no existing deployment's behavior changes unless it
+  explicitly configures an origin.
+* **Threat: the internal test environment's data being reachable from
+  the public internet by default.** Compose port publishing binds to
+  the host only by default (no `0.0.0.0` binding is configured); a
+  private-LAN exposure mode is documented as explicit future scope only,
+  never enabled by default.
+* **Threat: destructive tooling (reset/restore) running against the
+  wrong database.** `run-reset-test-environment.ps1` requires an
+  explicit `-ConfirmReset` switch and targets only the exact named
+  `postgres-test-env-data` Postgres volume (never a wildcard, never
+  `docker volume prune`); `run-restore-test-environment.ps1` requires
+  `-ConfirmRestore` and a matching compose-project-name sanity check
+  before it will `DROP DATABASE`. Neither is reachable from any API
+  endpoint - both are operator-invoked scripts only.
+* **Threat: seed data being created outside a safe environment.**
+  `python -m app.seed` refuses outright unless `settings.environment in
+  ("development", "test")` AND `settings.seed_enabled` is `True` -
+  checked both at `Settings` construction time
+  (`Settings._validate_seed_enabled`) and again at the point of use in
+  `app.seed._require_seed_allowed` (defense in depth). It is a CLI/
+  one-shot Compose service invocation only, never a public HTTP
+  endpoint.
+* **Threat: credential/secret leakage via backup or log output.**
+  `run-backup-test-environment.ps1` runs `pg_dump` INSIDE the postgres
+  container via `docker compose exec` - no password is ever passed on
+  this repository's own script command lines, and no credential appears
+  in the generated backup filename. Backend/worker/migration-runner/
+  seed logs never include passwords, session cookies, CSRF tokens,
+  encryption keys, raw patient identifiers, raw phone/email values,
+  rendered notification bodies, or full database connection URLs (see
+  "Logging" below, unchanged by this task).
+* **Not new scope**: role enforcement, tenant isolation, encrypted
+  sensitive fields, and masked frontend views are all already
+  implemented (MED-002 through MED-007) and unchanged by this task -
+  MED-008 only proves them end-to-end through a real browser session
+  rather than adding new authorization logic.
+
 ## Logging
 
 * Logging is structured (not free-text patient data).
