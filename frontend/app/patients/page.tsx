@@ -3,6 +3,10 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { apiFetch, errorMessage } from "../lib/api";
+import {
+  getConfiguredEnvironmentName,
+  isInternalTestEnvironment,
+} from "../lib/internal-test-environment";
 import { createPatient, listPatients, type Patient, type PatientCreatePayload } from "../lib/patients-api";
 import { canCreatePatient, type MembershipRole } from "../lib/patients-policy";
 import { IdentityBanner } from "../settings/identity-banner";
@@ -184,6 +188,12 @@ function CreatePatientForm({ onCreated }: { onCreated: (patient: Patient) => voi
   return (
     <form onSubmit={handleSubmit} style={{ border: "1px solid #ccc", padding: "1rem", borderRadius: 4, marginBottom: "1rem" }}>
       <h3>New patient</h3>
+      {isInternalTestEnvironment(getConfiguredEnvironmentName()) && (
+        <p role="alert" data-testid="synthetic-data-warning" style={{ color: "#7a1f1f", fontWeight: 600 }}>
+          Use only fictional information here — do not enter real names, national identifiers,
+          phone numbers, or email addresses.
+        </p>
+      )}
       <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.5rem" }}>
         <input value={firstName} onChange={(e) => setFirstName(e.target.value)} placeholder="First name" style={{ padding: "0.25rem" }} />
         <input value={lastName} onChange={(e) => setLastName(e.target.value)} placeholder="Last name" style={{ padding: "0.25rem" }} />
