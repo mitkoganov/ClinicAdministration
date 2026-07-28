@@ -74,9 +74,7 @@ _JS_FALLBACK = re.compile(
 
 # Compose/.env: PASSWORD=<value> where <value> is not an interpolation
 # (${...}) and not an allowed placeholder.
-_ENV_FILE_ASSIGNMENT = re.compile(
-    r"^([A-Za-z0-9_]*PASSWORD[A-Za-z0-9_]*)\s*[:=]\s*(.+)$"
-)
+_ENV_FILE_ASSIGNMENT = re.compile(r"^([A-Za-z0-9_]*PASSWORD[A-Za-z0-9_]*)\s*[:=]\s*(.+)$")
 
 # Documentation: a backtick-quoted value that looks like a real password
 # (mixed case, contains a digit or symbol) rather than an ALL-CAPS
@@ -95,6 +93,13 @@ def _looks_like_a_real_password(value: str) -> bool:
     if any(marker in normalized for marker in _ALLOWED_PLACEHOLDERS):
         return False
     if value.isupper():  # an environment-variable-name-shaped token
+        return False
+    if value.startswith("-"):
+        # A CLI flag (`--env-file`, `-ConfirmReset`, ...) - this
+        # repository's own docs legitimately backtick-quote plenty of
+        # these, and a real password is never spelled starting with a
+        # dash by convention (MED-008 repair cycle: false-positive found
+        # on `` `--env-file` `` in docs/internal-test-runbook.md).
         return False
     has_lower = any(c.islower() for c in value)
     has_digit_or_symbol = any(c.isdigit() or not c.isalnum() for c in value)
@@ -135,19 +140,13 @@ def scan() -> list[str]:
             for lineno, line in enumerate(text.splitlines(), start=1):
                 for match in _PY_FALLBACK.finditer(line):
                     value = match.group(2)
-                    if (
-                        value.strip().lower() not in _ALLOWED_PLACEHOLDERS
-                        and value != ""
-                    ):
+                    if value.strip().lower() not in _ALLOWED_PLACEHOLDERS and value != "":
                         findings.append(
                             f"{rel}:{lineno}: committed Python fallback for {match.group(1)}"
                         )
                 for match in _JS_FALLBACK.finditer(line):
                     value = match.group(2)
-                    if (
-                        value.strip().lower() not in _ALLOWED_PLACEHOLDERS
-                        and value != ""
-                    ):
+                    if value.strip().lower() not in _ALLOWED_PLACEHOLDERS and value != "":
                         findings.append(
                             f"{rel}:{lineno}: committed JS/TS fallback for {match.group(1)}"
                         )
@@ -165,9 +164,7 @@ def scan() -> list[str]:
                     "",
                 } or file_path.name.startswith(".env"):
                     stripped = line.strip()
-                    env_match = _ENV_FILE_ASSIGNMENT.match(
-                        stripped.lstrip("#- ").strip()
-                    )
+                    env_match = _ENV_FILE_ASSIGNMENT.match(stripped.lstrip("#- ").strip())
                     if env_match:
                         value = env_match.group(2).strip().strip('"')
                         if (
@@ -175,15 +172,14 @@ def scan() -> list[str]:
                             and not value.startswith("${")
                             and _looks_like_a_real_password(value)
                         ):
-                            findings.append(
-                                f"{rel}:{lineno}: committed env-file password value"
-                            )
+                            findings.append(f"{rel}:{lineno}: committed env-file password value")
                 if file_path.suffix == ".md":
                     if re.search(r"(?i)password", line):
                         for match in _DOC_BACKTICK_VALUE.finditer(line):
                             if _looks_like_a_real_password(match.group(1)):
                                 findings.append(
-                                    f"{rel}:{lineno}: documentation shows a working-looking password value"
+                                    f"{rel}:{lineno}: documentation shows a "
+                                    "working-looking password value"
                                 )
     return findings
 
