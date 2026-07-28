@@ -121,6 +121,23 @@ param(
 $root = Get-RepoRoot
 $fence = [string]::new('`', 3)
 
+function Get-SafeFence {
+    # MED-008 repair cycle (Codex tooling finding): a fixed 3-backtick
+    # fence closes early if $Content itself contains a triple-backtick
+    # run (e.g. docs/internal-testing.md's own shell-command examples),
+    # silently truncating the rest with no error or omission entry.
+    # Returns a fence one char longer than the longest backtick run in
+    # $Content (markdown rule: closing fence must be >= opening length),
+    # or plain 3 backticks when none are present - unchanged for every
+    # other file.
+    param([string]$Content)
+    $longest = 0
+    foreach ($m in [regex]::Matches($Content, '`+')) {
+        if ($m.Value.Length -gt $longest) { $longest = $m.Value.Length }
+    }
+    return [string]::new('`', [Math]::Max(3, $longest + 1))
+}
+
 # ===========================================================================
 # Compact evidence extraction (see -IncludeVerboseEvidence above for why).
 # Deterministic: every field comes from parsing the raw report's own
@@ -289,8 +306,12 @@ $authContextAllowlist = @(
 )
 
 # Top-level directories whose untracked/changed files are always candidates
-# for full-content review.
-$includedTopLevelDirs = @("backend", "frontend", ".ai-workflow", ".vscode")
+# for full-content review. `docs` and `scripts` added (MED-008 repair
+# cycle, Codex tooling finding): this allowlist pre-dated both
+# directories, so their files were silently omitted - not a Tier/budget
+# decision, a stale list. `scripts/` in particular holds this repair's own
+# credential-scanner evidence file.
+$includedTopLevelDirs = @("backend", "frontend", ".ai-workflow", ".vscode", "docs", "scripts")
 # `reports/` is excluded from this generic loop on purpose: it holds
 # generated output (including this very script's own packet/prompt/raw/
 # stderr/JSON/review-latest.md) which must never recursively include
@@ -303,6 +324,18 @@ $excludedTopLevelDirs = @("reports")
 # exact name.
 $includedRootExtensions = @(".md", ".yml", ".yaml", ".toml", ".json")
 $includedRootFilenames = @("docker-compose.yml", "docker-compose.override.yml", ".env.example", ".gitignore")
+# Generic dotenv EXAMPLE/TEMPLATE pattern (MED-008 repair cycle finding):
+# `.env.test-environment.example`'s own extension is literally `.example`,
+# absent from $includedRootExtensions, so it was silently omitted. A
+# pattern (not another one-off name) so any future `.env.*.example`
+# template is recognized automatically. The real `.env` never matches.
+$rootDotenvExampleRegex = '^\.env(\.[^.]+)*\.example$'
+# Auto-generated dependency lockfiles (MED-008 repair cycle, packet-budget
+# finding): when MODIFIED, a second full-content dump duplicates - at huge
+# size - what the combined unified diff section already shows. Added files
+# already skip this duplication (see the diff-collection code below); this
+# extends the same reasoning to modified lockfiles specifically.
+$lockfileBasenames = @("package-lock.json", "yarn.lock", "pnpm-lock.yaml")
 
 function ConvertTo-NormalizedReviewPath {
     # Canonical form used ONLY for set-membership comparison (never for
@@ -373,6 +406,7 @@ function Test-ReviewRelevantPath {
 
     if ($segments.Count -eq 1) {
         if ($includedRootFilenames -contains $RelNorm) { return $true }
+        if ($RelNorm -cmatch $rootDotenvExampleRegex) { return $true }
         $ext = [System.IO.Path]::GetExtension($RelNorm).ToLowerInvariant()
         if ($includedRootExtensions -contains $ext) { return $true }
     }
@@ -547,8 +581,9 @@ function Build-ReviewPacket {
         $displayPath = $doc -replace '\\', '/'
         if (Test-Path $full) {
             $content = Get-Content -Raw -Encoding utf8 -Path $full
+            $docFence = Get-SafeFence -Content $content
             Add-Section -Title "Governing document: $displayPath" -RelPath $displayPath `
-                -Content "$fence$(Get-FenceLang $doc)`n$content`n$fence" -Tier 1
+                -Content "$docFence$(Get-FenceLang $doc)`n$content`n$docFence" -Tier 1
             $reviewedCandidates.Add($displayPath)
         } else {
             Add-Section -Title "Governing document: $displayPath" -RelPath $displayPath `
@@ -618,8 +653,9 @@ function Build-ReviewPacket {
     $addedFilesNote = if ($addedFilePaths.Count -gt 0) {
         "`n`nWholly-added files ($($addedFilePaths.Count)) are intentionally NOT re-diffed here (this would just repeat every line as a `"+`" addition with zero prior state to contrast against) - each has its own full-content `"Tracked changed file`"/`"Untracked file`" section below instead, which is the complete review evidence for a pure addition:`n" + ($addedFilePaths -join "`n")
     } else { "" }
+    $diffFence = Get-SafeFence -Content $fullDiff
     Add-Section -Title "git diff --no-ext-diff -M --unified=80 $diffRangeArg (tracked MODIFIED/renamed/deleted file changes, relative to $baselineDescription - wholly-added files are excluded here, see note)" -RelPath "(git diff)" `
-        -Content "$fence`ndiff`n$fullDiff`n$fence$addedFilesNote" -Tier 1
+        -Content "$diffFence`ndiff`n$fullDiff`n$diffFence$addedFilesNote" -Tier 1
 
     # In Incremental mode, every file the diff touches is Tier 1 (never
     # droppable) - the whole point of this mode is that nothing the
@@ -676,8 +712,9 @@ function Build-ReviewPacket {
         foreach ($hint in ($securityCriticalHints + $authTestCoverageHints)) {
             if ($relNorm.EndsWith($hint)) { $tier = 1; break }
         }
+        $untrackedFence = Get-SafeFence -Content $content
         Add-Section -Title "Untracked file: $relNorm" -RelPath $relNorm `
-            -Content "$fence$(Get-FenceLang $relNorm)`n$content`n$fence" -Tier $tier
+            -Content "$untrackedFence$(Get-FenceLang $relNorm)`n$content`n$untrackedFence" -Tier $tier
         if (-not $reviewedCandidates.Contains($relNorm)) { $reviewedCandidates.Add($relNorm) }
     }
 
@@ -734,8 +771,9 @@ function Build-ReviewPacket {
             foreach ($hint in ($securityCriticalHints + $authTestCoverageHints)) {
                 if ($newRel.EndsWith($hint)) { $tier = 1; break }
             }
+            $renamedContentFence = Get-SafeFence -Content $content
             Add-Section -Title "Tracked $kind file (full current content): $oldRel -> $newRel ($statusCode)" -RelPath $newRel `
-                -Content "$fence$(Get-FenceLang $newRel)`n$content`n$fence" -Tier $tier
+                -Content "$renamedContentFence$(Get-FenceLang $newRel)`n$content`n$renamedContentFence" -Tier $tier
             if (-not $reviewedCandidates.Contains($newRel)) { $reviewedCandidates.Add($newRel) }
             continue
         }
@@ -780,13 +818,25 @@ function Build-ReviewPacket {
             continue
         }
 
-        $content = Get-Content -Raw -Encoding utf8 -LiteralPath $fullPath
         $tier = $defaultChangedFileTier
         foreach ($hint in ($securityCriticalHints + $authTestCoverageHints)) {
             if ($relNorm.EndsWith($hint)) { $tier = 1; break }
         }
-        Add-Section -Title "Tracked changed file ($statusCode, full current content - staged+unstaged combined): $relNorm" -RelPath $relNorm `
-            -Content "$fence$(Get-FenceLang $relNorm)`n$content`n$fence" -Tier $tier
+        if ($statusCode -ne "A" -and ($lockfileBasenames -contains [System.IO.Path]::GetFileName($relNorm))) {
+            # Auto-generated dependency lockfile, MODIFIED (not added): its
+            # actual delta is already fully visible in the combined unified
+            # diff above (never excluded from that diff the way added files
+            # are) - a second full-file dump here would just repeat, at
+            # enormous size, content the diff already showed cheaply.
+            # Still counted as reviewed/Tier<=2 for completeness purposes.
+            Add-Section -Title "Tracked changed file ($statusCode): $relNorm (auto-generated lockfile)" -RelPath $relNorm `
+                -Content "Not re-embedded in full - this is an auto-generated dependency lockfile. Its actual change is already fully shown in the combined unified diff section above (it is a MODIFIED file, never excluded from that diff)." -Tier $tier
+        } else {
+            $content = Get-Content -Raw -Encoding utf8 -LiteralPath $fullPath
+            $changedContentFence = Get-SafeFence -Content $content
+            Add-Section -Title "Tracked changed file ($statusCode, full current content - staged+unstaged combined): $relNorm" -RelPath $relNorm `
+                -Content "$changedContentFence$(Get-FenceLang $relNorm)`n$content`n$changedContentFence" -Tier $tier
+        }
         if (-not $reviewedCandidates.Contains($relNorm)) { $reviewedCandidates.Add($relNorm) }
     }
 
@@ -810,12 +860,14 @@ function Build-ReviewPacket {
     if (Test-Path $qualityGatePath) {
         $qgContent = Get-Content -Raw -Encoding utf8 -Path $qualityGatePath
         if ($IncludeVerboseEvidence) {
-            $qgSectionContent = "$fence`n$qgContent`n$fence"
+            $qgFence = Get-SafeFence -Content $qgContent
+            $qgSectionContent = "$qgFence`n$qgContent`n$qgFence"
         } else {
             $qgEvidence = Get-CompactEvidence -RawContent $qgContent -RelPath "reports/quality-gates-latest.md" `
                 -RequiredKeys @("overall_result", "backend_unit_test_count", "backend_integration_test_count", "backend_total_test_count") `
                 -PassKeys @("overall_result")
-            $qgSectionContent = "$fence`n$($qgEvidence.CompactContent)`n$fence"
+            $qgFence = Get-SafeFence -Content $qgEvidence.CompactContent
+            $qgSectionContent = "$qgFence`n$($qgEvidence.CompactContent)`n$qgFence"
         }
         Add-EvidenceSection -RelPath "reports/quality-gates-latest.md" `
             -Title "Latest quality-gate report (reports/quality-gates-latest.md)" `
@@ -835,12 +887,14 @@ function Build-ReviewPacket {
     if (Test-Path $migrationReportPath) {
         $migrationContent = Get-Content -Raw -Encoding utf8 -Path $migrationReportPath
         if ($IncludeVerboseEvidence) {
-            $migSectionContent = "$fence`n$migrationContent`n$fence"
+            $migFence = Get-SafeFence -Content $migrationContent
+            $migSectionContent = "$migFence`n$migrationContent`n$migFence"
         } else {
             $migEvidence = Get-CompactEvidence -RawContent $migrationContent -RelPath "reports/migration-validation-latest.md" `
                 -RequiredKeys @("target_revision", "upgrade_result", "downgrade_result", "reupgrade_result", "provider_exclusion_constraint", "room_exclusion_constraint") `
                 -PassKeys @("upgrade_result", "downgrade_result", "reupgrade_result", "provider_exclusion_constraint", "room_exclusion_constraint")
-            $migSectionContent = "$fence`n$($migEvidence.CompactContent)`n$fence"
+            $migFence = Get-SafeFence -Content $migEvidence.CompactContent
+            $migSectionContent = "$migFence`n$($migEvidence.CompactContent)`n$migFence"
         }
         Add-EvidenceSection -RelPath "reports/migration-validation-latest.md" `
             -Title "Migration upgrade/downgrade output (reports/migration-validation-latest.md)" `
@@ -868,8 +922,9 @@ function Build-ReviewPacket {
                 continue
             }
             $contextContent = Get-Content -Raw -Encoding utf8 -Path $fullContextPath
+            $contextFence = Get-SafeFence -Content $contextContent
             Add-Section -Title "Context file (unchanged in this incremental range): $contextPath" -RelPath $contextPath `
-                -Content "$fence$(Get-FenceLang $contextPath)`n$contextContent`n$fence" -Tier 2
+                -Content "$contextFence$(Get-FenceLang $contextPath)`n$contextContent`n$contextFence" -Tier 2
             $reviewedCandidates.Add($contextPath)
             [void]$liveEmbeddedNormalized.Add((ConvertTo-NormalizedReviewPath $contextPath))
         }
@@ -925,8 +980,9 @@ function Build-ReviewPacket {
                 $repairHistoryBase = ((& git -C $RepoRoot merge-base $baselineResolved $repairHistoryBaseRef) | Out-String).Trim()
                 $repairHistoryRaw = ((& git -C $RepoRoot log --format="commit %H%n%B" "$repairHistoryBase..$baselineResolved") | Out-String).Trim()
                 if ([string]::IsNullOrWhiteSpace($repairHistoryRaw)) { $repairHistoryRaw = "(baseline commit has no ancestry beyond $repairHistoryBaseRef - nothing to summarize)" }
+                $repairHistoryFence = Get-SafeFence -Content $repairHistoryRaw
                 Add-Section -Title "Repair history already covered by the baseline (commit messages, $repairHistoryBase..$baselineResolved)" `
-                    -RelPath "(repair history)" -Content "$fence`n$repairHistoryRaw`n$fence" -Tier 2
+                    -RelPath "(repair history)" -Content "$repairHistoryFence`n$repairHistoryRaw`n$repairHistoryFence" -Tier 2
             }
 
             # --- Tier 2: frontend-unchanged evidence - a compact manifest
@@ -1242,6 +1298,64 @@ if ($ValidateDiffCollection) {
         if (-not $headMismatchThrew) {
             $failures.Add("Scenario 18: -Incremental did not reject a -ToCommit that does not match actual current HEAD.")
         }
+
+        # 19/20/21: MED-008 repair cycle (Codex tooling finding) - a file
+        # under a top-level directory NOT in the original allowlist
+        # (docs/), and a root-level `.env.<name>.example` template file,
+        # must both be recognized as Tier 1 full-content review evidence,
+        # never silently routed to "Omitted files". The real `.env` (no
+        # `.example` suffix) must stay excluded regardless.
+        New-Item -ItemType Directory -Path (Join-Path $tempRepo "docs") -Force | Out-Null
+        Set-Content -Path (Join-Path $tempRepo "docs/new-guide.md") -Value "docs guide content`n" -NoNewline
+        Set-Content -Path (Join-Path $tempRepo ".env.some-environment.example") -Value "EXAMPLE_VAR=SET_ME`n" -NoNewline
+        Set-Content -Path (Join-Path $tempRepo ".env") -Value "REAL_SECRET=do-not-embed-me`n" -NoNewline
+
+        $dotfilePacket = Build-ReviewPacket -RepoRoot $tempRepo -ProtectedBranches @("main")
+        $dotfilePaths = @($dotfilePacket.ReviewedCandidates)
+
+        # 19: a file under a NEW top-level directory not previously in
+        # the allowlist is included as a full-content section, Tier 1.
+        if ($dotfilePaths -notcontains "docs/new-guide.md") {
+            $failures.Add("Scenario 19: docs/new-guide.md (new top-level directory) was not included as reviewed.")
+        }
+        $docsSection = $dotfilePacket.Sections | Where-Object { $_.Path -eq "docs/new-guide.md" } | Select-Object -First 1
+        if (-not $docsSection) {
+            $failures.Add("Scenario 19: docs/new-guide.md has no full-content section in the packet.")
+        } elseif ($docsSection.Content -notmatch [regex]::Escape("docs guide content")) {
+            $failures.Add("Scenario 19: docs/new-guide.md section content does not match the source file.")
+        }
+
+        # 20: a root-level `.env.<name>.example` template is included by
+        # pattern, not only the exact `.env.example` name.
+        if ($dotfilePaths -notcontains ".env.some-environment.example") {
+            $failures.Add("Scenario 20: .env.some-environment.example (dotenv example pattern) was not included as reviewed.")
+        }
+        $envExampleSection = $dotfilePacket.Sections | Where-Object { $_.Path -eq ".env.some-environment.example" } | Select-Object -First 1
+        if (-not $envExampleSection) {
+            $failures.Add("Scenario 20: .env.some-environment.example has no full-content section in the packet.")
+        } elseif ($envExampleSection.Content -notmatch [regex]::Escape("EXAMPLE_VAR=SET_ME")) {
+            $failures.Add("Scenario 20: .env.some-environment.example section content does not match the source file.")
+        }
+
+        # 21: the real, secret-bearing `.env` (no `.example` suffix) stays
+        # excluded - this fix must never widen the allowlist to cover it.
+        if ($dotfilePaths -contains ".env") {
+            $failures.Add("Scenario 21: the real .env file was incorrectly included as reviewed - it must always stay excluded.")
+        }
+
+        # 22: a file containing its OWN triple-backtick fenced code block
+        # (exactly the docs/internal-testing.md shape that motivated this
+        # fix) must be embedded in full, never truncated at the first
+        # internal fence - Get-SafeFence must pick a longer wrapper.
+        $selfFencedContent = "# Guide`n`nRun it:`n`n``````bash`necho hello`n``````n`nThis line comes AFTER the internal fence and must still be present."
+        Set-Content -Path (Join-Path $tempRepo "docs/self-fenced.md") -Value $selfFencedContent -NoNewline
+        $selfFencedPacket = Build-ReviewPacket -RepoRoot $tempRepo -ProtectedBranches @("main")
+        $selfFencedSection = $selfFencedPacket.Sections | Where-Object { $_.Path -eq "docs/self-fenced.md" } | Select-Object -First 1
+        if (-not $selfFencedSection) {
+            $failures.Add("Scenario 22: docs/self-fenced.md has no section in the packet at all.")
+        } elseif ($selfFencedSection.Content -notmatch [regex]::Escape("This line comes AFTER the internal fence and must still be present.")) {
+            $failures.Add("Scenario 22: content after the file's own internal triple-backtick fence was truncated - Get-SafeFence did not widen the wrapping fence.")
+        }
     } finally {
         Remove-Item -Recurse -Force $tempRepo -ErrorAction SilentlyContinue
     }
@@ -1252,7 +1366,7 @@ if ($ValidateDiffCollection) {
         exit 1
     }
 
-    Write-Host "Diff-collection validation PASSED (18 scenarios, disposable repo at $tempRepo, now removed)."
+    Write-Host "Diff-collection validation PASSED (22 scenarios, disposable repo at $tempRepo, now removed)."
     exit 0
 }
 
