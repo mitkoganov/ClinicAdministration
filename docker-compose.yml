@@ -101,6 +101,28 @@ services:
     networks:
       - clinic-net
 
+  # MED-007: the notification worker - opt-in only, mirroring
+  # `postgres-test`'s own `profiles: ["test"]` precedent. Never started
+  # by a plain `docker compose up` - only via
+  # `docker compose --profile worker up -d worker`. Polls the outbox
+  # against the SAME `backend` database; no separate DB, no Redis/queue
+  # dependency (PostgreSQL is the sole source of truth).
+  worker:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    profiles: ["worker"]
+    command: ["python", "-m", "app.worker"]
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-clinic}:${POSTGRES_PASSWORD:-clinic}@postgres:5432/${POSTGRES_DB:-clinic_admin}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - clinic-net
+
   frontend:
     build:
       context: ./frontend

@@ -6,8 +6,16 @@ from app.api.availability import router as availability_router
 from app.api.calendar_blocks import router as calendar_blocks_router
 from app.api.clinic import router as clinic_router
 from app.api.health import router as health_router
+from app.api.notification_settings import router as notification_settings_router
+from app.api.notification_templates import router as notification_templates_router
+from app.api.notifications import appointment_notifications_router, patient_notifications_router
+from app.api.notifications import router as notifications_router
+from app.api.patient_communication_preferences import (
+    router as patient_communication_preferences_router,
+)
 from app.api.patients import router as patients_router
 from app.api.provider_schedules import router as provider_schedules_router
+from app.api.reminder_rules import router as reminder_rules_router
 from app.api.rooms import router as rooms_router
 from app.api.service_types import router as service_types_router
 from app.api.staff import router as staff_router
@@ -44,6 +52,13 @@ def create_app() -> FastAPI:
     app.include_router(availability_router)
     app.include_router(appointments_router)
     app.include_router(patients_router)
+    app.include_router(notification_settings_router)
+    app.include_router(reminder_rules_router)
+    app.include_router(notification_templates_router)
+    app.include_router(notifications_router)
+    app.include_router(appointment_notifications_router)
+    app.include_router(patient_notifications_router)
+    app.include_router(patient_communication_preferences_router)
 
     return app
 

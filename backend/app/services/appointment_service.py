@@ -12,6 +12,7 @@ from app.core.authorization import (
     CALENDAR_WRITE_ROLES,
     require_role,
 )
+from app.core.config import Settings, get_settings
 from app.core.errors import (
     CalendarConflictError,
     ConflictError,
@@ -24,14 +25,22 @@ from app.models.appointment import Appointment, AppointmentStatus
 from app.models.appointment_service_type import ServiceTypeStatus
 from app.models.clinic_room import ClinicRoomStatus
 from app.models.membership import MembershipStatus
-from app.models.patient import PatientStatus
+from app.models.notification_outbox import NotificationOutbox
+from app.models.notification_settings import TenantNotificationSettings
+from app.models.patient import Patient, PatientStatus
+from app.models.tenant import Tenant
 from app.repositories.appointment import AppointmentRepository
 from app.repositories.appointment_service_type import AppointmentServiceTypeRepository
 from app.repositories.clinic_room import ClinicRoomRepository
 from app.repositories.membership import MembershipRepository
+from app.repositories.notification_message import NotificationMessageRepository
+from app.repositories.notification_outbox import NotificationOutboxRepository
 from app.repositories.patient import PatientRepository
 from app.repositories.tenant import TenantRepository
 from app.services.availability_service import AvailabilityService
+from app.services.notification_outbox_service import NotificationOutboxService
+from app.services.notification_settings_service import NotificationSettingsService
+from app.services.reminder_scheduling_service import ReminderSchedulingService
 
 _RESOURCE_TYPE = "appointment"
 
@@ -86,8 +95,9 @@ def _overlap_constraint_name(exc: IntegrityError) -> str | None:
 
 
 class AppointmentService:
-    def __init__(self, db: Session) -> None:
+    def __init__(self, db: Session, settings: Settings | None = None) -> None:
         self._db = db
+        self._settings = settings or get_settings()
         self._repo = AppointmentRepository(db)
         self._service_types = AppointmentServiceTypeRepository(db)
         self._rooms = ClinicRoomRepository(db)
@@ -95,6 +105,138 @@ class AppointmentService:
         self._tenants = TenantRepository(db)
         self._patients = PatientRepository(db)
         self._availability = AvailabilityService(db)
+        # MED-007: notification-aware appointment integration. Every insert
+        # made through these happens INSIDE the same DB transaction as the
+        # appointment mutation, immediately before that method's own
+        # `self._db.commit()` (see "Atomic outbox enqueue") - never a
+        # transport call from inside this service; only an outbox row is
+        # written, and the worker sends later, out-of-band.
+        self._notification_settings = NotificationSettingsService(db)
+        self._outbox_service = NotificationOutboxService(db, self._settings)
+        self._reminder_scheduling = ReminderSchedulingService(db, self._settings)
+        self._notification_outbox_repo = NotificationOutboxRepository(db)
+        self._notification_message_repo = NotificationMessageRepository(db)
+
+    # --- MED-007: notification integration helpers -----------------------
+
+    def _resolve_notification_context(
+        self, appointment: Appointment
+    ) -> tuple[Tenant, TenantNotificationSettings, Patient | None, str | None, str] | None:
+        tenant = self._tenants.get_by_id(appointment.tenant_id)
+        if tenant is None:
+            return None
+        tenant_settings = self._notification_settings.get_or_create(appointment.tenant_id)
+        patient: Patient | None = None
+        if appointment.patient_id is not None:
+            patient = self._patients.get_by_id(appointment.tenant_id, appointment.patient_id)
+        room_name: str | None = None
+        if appointment.room_id is not None:
+            room = self._rooms.get_by_id(appointment.tenant_id, appointment.room_id)
+            room_name = room.name if room is not None else None
+        service_type = self._service_types.get_by_id(
+            appointment.tenant_id, appointment.service_type_id
+        )
+        service_type_name = service_type.name if service_type is not None else ""
+        return tenant, tenant_settings, patient, room_name, service_type_name
+
+    def _notify_appointment_event(
+        self,
+        appointment: Appointment,
+        event_type: str,
+        *,
+        previous_starts_at: datetime | None = None,
+        cancellation_reason_category: str | None = None,
+    ) -> NotificationOutbox | None:
+        """Never raises: a notification-enqueue failure must never block
+        or roll back the appointment mutation it's attached to (the
+        outbox insert only ever fails on a genuine idempotency-constraint
+        no-op, which the service already treats as a safe `None`
+        return - see NotificationOutboxService). Returns the created
+        outbox row (or `None`) so the caller can emit a `notification.
+        queued` audit AFTER its own commit - never before, matching this
+        codebase's commit-then-audit sequencing exactly."""
+        resolved = self._resolve_notification_context(appointment)
+        if resolved is None:
+            return None
+        tenant, tenant_settings, patient, room_name, service_type_name = resolved
+        return self._outbox_service.enqueue_appointment_event(
+            tenant=tenant,
+            tenant_settings=tenant_settings,
+            appointment=appointment,
+            patient=patient,
+            event_type=event_type,
+            room_name=room_name,
+            service_type_name=service_type_name,
+            previous_starts_at=previous_starts_at,
+            cancellation_reason_category=cancellation_reason_category,
+        )
+
+    def _materialize_reminders(self, appointment: Appointment) -> list[NotificationOutbox]:
+        resolved = self._resolve_notification_context(appointment)
+        if resolved is None:
+            return []
+        tenant, tenant_settings, patient, room_name, service_type_name = resolved
+        return self._reminder_scheduling.materialize_for_appointment(
+            tenant=tenant,
+            tenant_settings=tenant_settings,
+            appointment=appointment,
+            patient=patient,
+            room_name=room_name,
+            service_type_name=service_type_name,
+        )
+
+    def _cancel_pending_notifications(self, appointment: Appointment) -> None:
+        """Broad, aggregate-wide invalidation - used ONLY by `cancel()`
+        (via `_transition`'s `CANCELLED` branch), matching task.md's own
+        "an appointment.cancelled outbox row may itself be enqueued"
+        policy intentionally cancelling every still-pending notification
+        for an appointment that will never happen. Never used by
+        reschedule/complete/no_show - see `_cancel_pending_reminders`."""
+        self._notification_outbox_repo.cancel_pending_for_aggregate(
+            appointment.tenant_id, "appointment", appointment.id
+        )
+
+    def _cancel_pending_reminders(self, appointment: Appointment) -> None:
+        """Narrow invalidation - cancels ONLY pending REMINDER-derived
+        outbox rows for this appointment, based on explicit reminder
+        identity (`event_type == "appointment.reminder_due"`), never
+        subject/body/template text. Used by `reschedule`/`complete`/
+        `no_show`: an unsent `appointment.created`/`appointment.
+        confirmed`/`appointment.rescheduled`/manual-send notification
+        must survive these transitions untouched (see tasks/current/
+        task.md "Reminder invalidation" / "Complete/no-show"). Also
+        synchronizes the linked `NotificationMessage` rows' own status -
+        the outbox is the worker's claim/processing record, but the
+        message is what every history/audit view actually shows, so
+        leaving it at a stale QUEUED forever (never reflecting the
+        cancellation) would be its own correctness gap."""
+        cancelled_outbox_rows = (
+            self._notification_outbox_repo.cancel_pending_reminders_for_aggregate(
+                appointment.tenant_id, "appointment", appointment.id
+            )
+        )
+        self._notification_message_repo.cancel_by_outbox_ids(
+            [row.id for row in cancelled_outbox_rows]
+        )
+
+    def _audit_queued(self, context: TenantContext, rows: list[NotificationOutbox | None]) -> None:
+        """`notification.queued` - fires only AFTER the caller's own
+        `self._db.commit()`, one event per outbox row actually created in
+        that transaction (never for a `None` - a gated-off or idempotent-
+        no-op enqueue is not a state change worth auditing)."""
+        for row in rows:
+            if row is None:
+                continue
+            emit_audit_event(
+                AuditEvent(
+                    event_type="notification.queued",
+                    actor_user_id=context.user_id,
+                    target_resource_type="notification",
+                    outcome=AuditOutcome.SUCCESS,
+                    tenant_id=context.tenant_id,
+                    target_resource_id=row.id,
+                )
+            )
 
     # --- Reads --------------------------------------------------------
 
@@ -403,6 +545,16 @@ class AppointmentService:
             self._audit(context, "appointment.created", AuditOutcome.REJECTED)
             raise
 
+        # MED-007: `automatic_confirmation_enabled` may transition a
+        # newly created appointment straight to CONFIRMED - still through
+        # the same repository write (never bypassing `_ALLOWED_
+        # TRANSITIONS`, which governs post-creation transitions only;
+        # creation itself has no "from" state to validate against).
+        tenant_settings = self._notification_settings.get_or_create(context.tenant_id)
+        initial_status = (
+            AppointmentStatus.CONFIRMED if tenant_settings.automatic_confirmation_enabled else None
+        )
+
         try:
             appointment = self._repo.create(
                 context.tenant_id,
@@ -417,6 +569,7 @@ class AppointmentService:
                 notes=notes,
                 created_by_user_id=context.user_id,
                 patient_id=patient_id,
+                status=initial_status,
             )
         except IntegrityError as exc:
             self._db.rollback()
@@ -428,7 +581,21 @@ class AppointmentService:
                 "This time conflicts with another appointment.", code="appointment_conflict"
             ) from exc
 
+        # Outbox enqueue + reminder materialization share THIS transaction
+        # with the appointment insert above - both happen before the one
+        # `self._db.commit()` below (see "Atomic outbox enqueue").
+        queued_rows: list[NotificationOutbox | None] = [
+            self._notify_appointment_event(appointment, "appointment.created")
+        ]
+        if initial_status == AppointmentStatus.CONFIRMED:
+            # The trigger is the STATE TRANSITION, not the calling code
+            # path - automatic confirmation fires the same notification a
+            # manual confirm() would (see "Appointment workflow").
+            queued_rows.append(self._notify_appointment_event(appointment, "appointment.confirmed"))
+        queued_rows.extend(self._materialize_reminders(appointment))
+
         self._db.commit()
+        self._audit_queued(context, queued_rows)
         if override_availability:
             self._audit(context, "appointment.override_used", AuditOutcome.SUCCESS, appointment.id)
         if patient_id is not None:
@@ -570,7 +737,24 @@ class AppointmentService:
                 code="stale_version",
             )
 
+        # MED-007: cancel every obsolete pending REMINDER (old starts_at/
+        # version) and re-materialize against the new starts_at/version -
+        # new idempotency keys naturally differ, so there is no key
+        # collision (see "Reminder invalidation"). Both happen in THIS
+        # transaction, before the commit below. Deliberately narrow -
+        # never the broad aggregate-wide cancellation: an unsent
+        # appointment.created/appointment.confirmed/manual-send
+        # notification for this appointment must survive a reschedule.
+        self._cancel_pending_reminders(updated)
+        queued_rows: list[NotificationOutbox | None] = [
+            self._notify_appointment_event(
+                updated, "appointment.rescheduled", previous_starts_at=existing.starts_at
+            )
+        ]
+        queued_rows.extend(self._materialize_reminders(updated))
+
         self._db.commit()
+        self._audit_queued(context, queued_rows)
         if override_availability:
             self._audit(context, "appointment.override_used", AuditOutcome.SUCCESS, updated.id)
         self._audit(context, "appointment.rescheduled", AuditOutcome.SUCCESS, updated.id)
@@ -699,7 +883,35 @@ class AppointmentService:
                 code="stale_version",
             )
 
+        # MED-007: shared by confirm/complete/no_show/cancel - all in
+        # THIS transaction, before the commit below (see "Appointment
+        # integration"). complete/no_show cancel pending REMINDERS only
+        # (there is no reason to remind about an appointment that already
+        # happened) - an unsent appointment.created/appointment.confirmed/
+        # manual-send notification must survive; cancel() alone uses the
+        # broader aggregate-wide invalidation (task.md's own documented,
+        # intentionally different boundary for a cancelled appointment
+        # that will never happen at all). confirm/cancel additionally
+        # enqueue their own patient-facing notice (gated by tenant/
+        # preference settings inside NotificationOutboxService);
+        # complete/no_show never enqueue a patient-facing notice by
+        # default.
+        if target_status in (AppointmentStatus.COMPLETED, AppointmentStatus.NO_SHOW):
+            self._cancel_pending_reminders(updated)
+        elif target_status == AppointmentStatus.CANCELLED:
+            self._cancel_pending_notifications(updated)
+        queued_row: NotificationOutbox | None = None
+        if event_type == "appointment.confirmed":
+            queued_row = self._notify_appointment_event(updated, event_type)
+        elif event_type == "appointment.cancelled":
+            queued_row = self._notify_appointment_event(
+                updated,
+                event_type,
+                cancellation_reason_category="по решение на клиниката",
+            )
+
         self._db.commit()
+        self._audit_queued(context, [queued_row])
         self._audit(context, event_type, AuditOutcome.SUCCESS, updated.id)
         return updated
 
