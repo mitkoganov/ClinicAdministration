@@ -449,21 +449,14 @@ $includedRootFilenames = @("docker-compose.yml", "docker-compose.override.yml", 
 # pattern (not another one-off name) so any future `.env.*.example`
 # template is recognized automatically. The real `.env` never matches.
 $rootDotenvExampleRegex = '^\.env(\.[^.]+)*\.example$'
-# Auto-generated dependency lockfiles (MED-008 repair cycle, packet-budget
-# finding): when MODIFIED, a second full-content dump duplicates - at huge
-# size - what the combined unified diff section already shows. Added files
-# already skip this duplication (see the diff-collection code below); this
-# extends the same reasoning to modified lockfiles specifically.
+# Auto-generated dependency lockfiles: kept as their own named case (see the
+# diff-collection code below) purely for a clearer packet message ("this is
+# an auto-generated lockfile", not just "see diff above") - the general
+# diff-first policy just below already covers every OTHER modified/renamed/
+# copied tracked file the same way, so no separate per-path list (like the
+# former $noDuplicateFullContentPaths, which singled out only this script's
+# own path) is needed any more.
 $lockfileBasenames = @("package-lock.json", "yarn.lock", "pnpm-lock.yaml")
-# This review script's OWN path (MED-008 repair cycle, further
-# packet-budget finding): every prior repair round that touches this
-# file adds to it, so its full-content dump keeps growing right
-# alongside its own diff - by now large enough on its own to push a
-# packet over budget. Same reasoning as the lockfile case immediately
-# above: a MODIFIED (not added) copy's actual delta is already fully
-# visible in the combined diff section, so a second full dump here is
-# pure duplication at this file's own considerable size.
-$noDuplicateFullContentPaths = @(".ai-workflow/scripts/run-review.ps1")
 
 function ConvertTo-NormalizedReviewPath {
     # Canonical form used ONLY for set-membership comparison (never for
@@ -960,7 +953,16 @@ function Build-ReviewPacket {
         foreach ($hint in ($securityCriticalHints + $authTestCoverageHints)) {
             if ($relNorm.EndsWith($hint)) { $tier = 1; break }
         }
-        if ($statusCode -ne "A" -and ($lockfileBasenames -contains [System.IO.Path]::GetFileName($relNorm))) {
+        if ($statusCode -eq "A") {
+            # Wholly-added file: excluded from the combined diff above (see
+            # its own note - "every line is new" would just be duplication
+            # the other direction), so full current content here is the
+            # ONLY place its content is reviewable. Always embedded in full.
+            $content = Get-Content -Raw -Encoding utf8 -LiteralPath $fullPath
+            $changedContentFence = Get-SafeFence -Content $content
+            Add-Section -Title "Tracked changed file ($statusCode, full current content - staged+unstaged combined): $relNorm" -RelPath $relNorm `
+                -Content "$changedContentFence$(Get-FenceLang $relNorm)`n$content`n$changedContentFence" -Tier $tier
+        } elseif ($lockfileBasenames -contains [System.IO.Path]::GetFileName($relNorm)) {
             # Auto-generated dependency lockfile, MODIFIED (not added): its
             # actual delta is already fully visible in the combined unified
             # diff above (never excluded from that diff the way added files
@@ -969,14 +971,25 @@ function Build-ReviewPacket {
             # Still counted as reviewed/Tier<=2 for completeness purposes.
             Add-Section -Title "Tracked changed file ($statusCode): $relNorm (auto-generated lockfile)" -RelPath $relNorm `
                 -Content "Not re-embedded in full - this is an auto-generated dependency lockfile. Its actual change is already fully shown in the combined unified diff section above (it is a MODIFIED file, never excluded from that diff)." -Tier $tier
-        } elseif ($statusCode -ne "A" -and ($noDuplicateFullContentPaths -contains $relNorm)) {
-            Add-Section -Title "Tracked changed file ($statusCode): $relNorm (large tooling script - see diff)" -RelPath $relNorm `
-                -Content "Not re-embedded in full - its actual change is already fully shown in the combined unified diff section above (it is a MODIFIED file, never excluded from that diff). Full content is available in the working tree at this path." -Tier $tier
         } else {
-            $content = Get-Content -Raw -Encoding utf8 -LiteralPath $fullPath
-            $changedContentFence = Get-SafeFence -Content $content
-            Add-Section -Title "Tracked changed file ($statusCode, full current content - staged+unstaged combined): $relNorm" -RelPath $relNorm `
-                -Content "$changedContentFence$(Get-FenceLang $relNorm)`n$content`n$changedContentFence" -Tier $tier
+            # General diff-first policy (Codex repair finding, MED-008
+            # packet-optimization repair cycle): ANY non-added tracked
+            # change (modified, renamed, copied) is never excluded from
+            # the combined unified diff section above, which - at
+            # --unified=80 - already shows near-total file content around
+            # every change. A second full-content dump here duplicated
+            # that same content a second time, at full size, for EVERY
+            # modified file in the packet (not just lockfiles/this
+            # script - previously the only two special-cased paths).
+            # This was, by a wide margin, the single largest contributor
+            # to packet size on a long-lived Incremental branch: measured
+            # at over 250,000 duplicated characters across this branch's
+            # own modified files in one real packet build. Still counted
+            # as reviewed/Tier<=2 for completeness purposes - only the
+            # SECOND copy of the content is removed, never the file's
+            # reviewability.
+            Add-Section -Title "Tracked changed file ($statusCode): $relNorm (see combined diff above)" -RelPath $relNorm `
+                -Content "Not re-embedded in full - its actual change is already fully shown in the combined unified diff section above (it is a MODIFIED/renamed/copied file, never excluded from that diff). Full content is available in the working tree at this path." -Tier $tier
         }
         if (-not $reviewedCandidates.Contains($relNorm)) { $reviewedCandidates.Add($relNorm) }
     }
@@ -1403,9 +1416,18 @@ if ($ValidateDiffCollection) {
         # 3
         $mixedCount = @($paths | Where-Object { $_ -eq "mixed.md" }).Count
         if ($mixedCount -ne 1) { $failures.Add("Scenario 3: mixed.md should appear exactly once in reviewed candidates, found $mixedCount.") }
+        # mixed.md is a MODIFIED (not added) file, so per the diff-first
+        # de-duplication policy its own per-file section is a short
+        # "see combined diff above" note - the final working-tree
+        # content proof now lives in the combined diff section instead
+        # (Codex repair finding, MED-008 packet-optimization repair cycle).
         $mixedSection = $packet.Sections | Where-Object { $_.Path -eq "mixed.md" } | Select-Object -First 1
-        if (-not $mixedSection -or $mixedSection.Content -notmatch [regex]::Escape("final unstaged layer")) {
-            $failures.Add("Scenario 3: mixed.md section does not contain the final working-tree content.")
+        if (-not $mixedSection) {
+            $failures.Add("Scenario 3: mixed.md has no per-file section at all.")
+        }
+        $mixedDiffSection = $packet.Sections | Where-Object { $_.Path -eq "(git diff)" } | Select-Object -First 1
+        if (-not $mixedDiffSection -or $mixedDiffSection.Content -notmatch [regex]::Escape("final unstaged layer")) {
+            $failures.Add("Scenario 3: the combined diff section does not contain mixed.md's final working-tree content.")
         }
         # 4
         if ($paths -notcontains "new-staged.md") { $failures.Add("Scenario 4: staged new file (new-staged.md) was not included.") }
@@ -1729,6 +1751,96 @@ Some task
         if ($taskMdContext.ResolvedTaskId -ne "MED-008" -or $taskMdContext.DetectionSource -ne "tasks/current/task.md") {
             $failures.Add("Scenario 28 (E): with no explicit -TaskId, tasks/current/task.md's Task ID (MED-008) was not honored as the resolution source (got '$($taskMdContext.ResolvedTaskId)' via '$($taskMdContext.DetectionSource)').")
         }
+
+        # ---------------------------------------------------------------
+        # 29-32: packet-size duplication regression (Codex repair finding,
+        # MED-008 packet-optimization repair cycle) - a MODIFIED tracked
+        # file must never be embedded both as a full unified diff AND a
+        # second full-current-content dump; an ADDED file (excluded from
+        # the combined diff by design) must still always get full
+        # content; a modified reports/ file must never leak into the
+        # combined diff; and the soft packet budget itself must never be
+        # silently raised as a substitute for real de-duplication.
+        # ---------------------------------------------------------------
+        & git -C $tempRepo checkout -q main *>$null
+
+        # 29 (Scenario A/F): a large MODIFIED tracked file, changed in
+        # only one place, must be represented ONLY via the combined diff
+        # section - never a second full-content dump. This duplication
+        # (present for every non-added modified/renamed file, not just
+        # this script itself) was, by a wide margin, the single largest
+        # contributor to packet size on a long-lived Incremental branch.
+        New-Item -ItemType Directory -Path (Join-Path $tempRepo ".ai-workflow") -Force | Out-Null
+        $largeFileLines = 1..400 | ForEach-Object { "line $_ of a large tracked file" }
+        Set-Content -Path (Join-Path $tempRepo ".ai-workflow/large-tracked-file.ps1") -Value ($largeFileLines -join "`n") -NoNewline
+        & git -C $tempRepo add ".ai-workflow/large-tracked-file.ps1" *>$null
+        & git -C $tempRepo commit -q -m "add large tracked file" *>$null
+        $largeFileLinesModified = $largeFileLines.Clone()
+        $largeFileLinesModified[200] = "CHANGED MARKER line 201 of a large tracked file"
+        Set-Content -Path (Join-Path $tempRepo ".ai-workflow/large-tracked-file.ps1") -Value ($largeFileLinesModified -join "`n") -NoNewline
+
+        $largeFilePacket = Build-ReviewPacket -RepoRoot $tempRepo -ProtectedBranches @("main")
+        $largeFileSection = $largeFilePacket.Sections | Where-Object { $_.Path -eq ".ai-workflow/large-tracked-file.ps1" } | Select-Object -First 1
+        if (-not $largeFileSection) {
+            $failures.Add("Scenario 29 (A): .ai-workflow/large-tracked-file.ps1 (modified) has no per-file section at all.")
+        } elseif ($largeFileSection.Content.Length -gt 2000) {
+            $failures.Add("Scenario 29 (A): .ai-workflow/large-tracked-file.ps1's per-file section is $($largeFileSection.Content.Length) chars - looks like a full-content duplicate, not the short 'see diff above' note.")
+        } elseif ($largeFileSection.Content -notmatch "combined unified diff") {
+            $failures.Add("Scenario 29 (A): .ai-workflow/large-tracked-file.ps1's per-file section does not reference the combined diff.")
+        }
+        $largeFileDiffSection = $largeFilePacket.Sections | Where-Object { $_.Path -eq "(git diff)" } | Select-Object -First 1
+        if (-not $largeFileDiffSection -or $largeFileDiffSection.Content -notmatch [regex]::Escape("CHANGED MARKER line 201")) {
+            $failures.Add("Scenario 29 (A): the actual change to .ai-workflow/large-tracked-file.ps1 is not visible in the combined diff section.")
+        }
+
+        # 30 (Scenario B): a wholly-ADDED file must still always get full
+        # content - the diff-first de-duplication policy above must never
+        # be widened to also downgrade added files (they are excluded
+        # from the combined diff by design, so full content here is the
+        # ONLY place their content is reviewable).
+        $addedLargeLines = 1..300 | ForEach-Object { "added line $_" }
+        Set-Content -Path (Join-Path $tempRepo "added-large-file.md") -Value ($addedLargeLines -join "`n") -NoNewline
+        $addedFilePacket = Build-ReviewPacket -RepoRoot $tempRepo -ProtectedBranches @("main")
+        $addedFileSection = $addedFilePacket.Sections | Where-Object { $_.Path -eq "added-large-file.md" } | Select-Object -First 1
+        if (-not $addedFileSection) {
+            $failures.Add("Scenario 30 (B): added-large-file.md (wholly-added) has no per-file section.")
+        } elseif ($addedFileSection.Content -notmatch [regex]::Escape("added line 150")) {
+            $failures.Add("Scenario 30 (B): added-large-file.md's full content is missing/truncated - added files must always get full content, never diff-only.")
+        }
+        Remove-Item -Path (Join-Path $tempRepo "added-large-file.md") -ErrorAction SilentlyContinue
+
+        # 31 (Scenario G): a modified reports/ file must never leak into
+        # the combined diff section (it may already be separately,
+        # compactly embedded as allowlisted evidence elsewhere - a raw
+        # diff dump of it here would be pure duplication).
+        Set-Content -Path (Join-Path $tempRepo "README.md") -Value "# base`nupdated`n" -NoNewline
+        New-Item -ItemType Directory -Path (Join-Path $tempRepo "reports") -Force | Out-Null
+        Set-Content -Path (Join-Path $tempRepo "reports\generated-evidence.md") -Value "UNIQUE_REPORTS_MARKER_V1`n" -NoNewline
+        & git -C $tempRepo add -A *>$null
+        & git -C $tempRepo commit -q -m "settle before reports diff scenario" *>$null
+        Set-Content -Path (Join-Path $tempRepo "README.md") -Value "# base`nupdated again (keeps uncommitted mode active)`n" -NoNewline
+        Set-Content -Path (Join-Path $tempRepo "reports\generated-evidence.md") -Value "UNIQUE_REPORTS_MARKER_V2 (changed)`n" -NoNewline
+
+        $reportsPacket = Build-ReviewPacket -RepoRoot $tempRepo -ProtectedBranches @("main")
+        if ($reportsPacket.Mode -ne "uncommitted") {
+            $failures.Add("Scenario 31 (G): expected 'uncommitted' mode with a real non-reports change present, got '$($reportsPacket.Mode)'.")
+        }
+        $reportsDiffSection = $reportsPacket.Sections | Where-Object { $_.Path -eq "(git diff)" } | Select-Object -First 1
+        if ($reportsDiffSection -and $reportsDiffSection.Content -match "UNIQUE_REPORTS_MARKER_V2") {
+            $failures.Add("Scenario 31 (G): a modified reports/ file's content leaked into the combined diff section - reports/ must be excluded from it.")
+        }
+
+        # 32 (Scenario H): the soft packet budget itself must never be
+        # silently raised as a substitute for real de-duplication.
+        # $MaxPacketChars itself is assigned later in the main script body
+        # (after this validation block, which exits before reaching it),
+        # so it is not yet in scope here - read the script's own source
+        # text directly to confirm the budget constant itself was never
+        # silently raised.
+        $ownSourceText = Get-Content -Raw -Encoding utf8 -LiteralPath $PSCommandPath
+        if ($ownSourceText -notmatch '\$MaxPacketChars\s*=\s*950000\b') {
+            $failures.Add("Scenario 32 (H): `$MaxPacketChars no longer matches the documented 950000 value in the script source - the budget must never be raised to work around a too-large packet.")
+        }
     } finally {
         Remove-Item -Recurse -Force $tempRepo -ErrorAction SilentlyContinue
     }
@@ -1739,7 +1851,7 @@ Some task
         exit 1
     }
 
-    Write-Host "Diff-collection validation PASSED (28 scenarios, disposable repo at $tempRepo, now removed)."
+    Write-Host "Diff-collection validation PASSED (32 scenarios, disposable repo at $tempRepo, now removed)."
     exit 0
 }
 
