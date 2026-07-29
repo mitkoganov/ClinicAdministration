@@ -544,19 +544,46 @@ def _ensure_appointment(
     notes: str,
     transition: str,
 ) -> tuple[Any, bool]:
-    """Natural key is "does this patient already have an appointment" -
-    each seeded patient has exactly one, so this is unambiguous and never
-    duplicates. `transition` selects the lifecycle state to drive the
-    fresh appointment to (mirrors the exact backdating precedent
-    `tests/integration/test_notification_lifecycle_invalidation_scope.py
-    ::_backdate_appointment_start` already establishes for
-    completed/no_show, since `create()` itself refuses a past
-    `starts_at`)."""
+    """Natural key (Codex repair finding, MED-008 repair cycle 6): the
+    (patient, room, service type) combination the seed always uses for
+    this patient's ONE designated fixture appointment - never merely
+    "does this patient have any appointment at all". This matters because
+    a manually created appointment for the SAME seeded patient (e.g. an
+    operator testing "book with a different room/service" by hand) must
+    never be mistaken for the seed's own fixture, and a deleted/replaced
+    fixture must still be reliably found-missing and recreated.
+
+    Deliberately EXCLUDES `provider_user_id` from the identity, even
+    though the seed always books the same provider (the tenant owner):
+    `_ensure_account` recreates a deleted account under a brand-new
+    UUID (see its own docstring), so a provider account that was deleted
+    and reconciled back would otherwise change the "identity" of an
+    appointment that never actually needed recreating, causing this
+    function to try to double-book the same room/time and fail with a
+    room-overlap conflict - room/service type, by contrast, are reused
+    in place by `_ensure_room`/`_ensure_service_type` (never recreated
+    under a new id once they exist), so they stay stable across reruns.
+
+    Deliberately excludes `starts_at` too: the fixture's scheduled time
+    is always relative to whenever it was actually created (`now() +
+    minutes_ahead`, see below), so a rerun a day/week later must still
+    recognize the SAME fixture rather than creating a duplicate at a new
+    time - no schema change/migration and no patient-visible `notes`
+    marker are used, per this task's explicit constraints; every field
+    used here already exists and is never shown to patients."""
     existing_appts, _total = patient_service.list_appointments(
-        context, patient_id, limit=1, offset=0
+        context, patient_id, limit=50, offset=0
     )
-    if existing_appts:
-        return existing_appts[0], False
+    seed_fixture = next(
+        (
+            appt
+            for appt in existing_appts
+            if appt.room_id == room_id and appt.service_type_id == service_type_id
+        ),
+        None,
+    )
+    if seed_fixture is not None:
+        return seed_fixture, False
 
     now = datetime.now(UTC)
     starts_at = now + timedelta(minutes=minutes_ahead)

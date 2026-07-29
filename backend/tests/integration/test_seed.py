@@ -5,6 +5,8 @@ example. Uses the disposable integration-test database only (see
 tests/conftest.py's db_session SAVEPOINT-per-test isolation) - never the
 normal developer database."""
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from sqlalchemy import select
 
@@ -1309,3 +1311,282 @@ def test_seed_normal_patient_service_commit_behavior_unchanged(db_session, monke
     )
 
     assert commit_calls["n"] == 1
+
+
+# --- Stable appointment fixture identity (Codex repair finding, MED-008
+# repair cycle 6) -- reconciliation used to match "does this patient have
+# ANY appointment at all", so a manually created appointment for a
+# seeded patient could be mistaken for the seed's own fixture, and a
+# deleted fixture might not be reliably recreated. The natural key is
+# now (patient, provider, room, service type) - the fixed combination the
+# seed always uses for that patient's ONE designated fixture - deliberately
+# excluding `starts_at`, which is always relative to whenever the fixture
+# was actually created.
+
+
+def _ensure_room_and_service(db_session, primary: Tenant):
+    from app.models.appointment_service_type import AppointmentServiceType
+    from app.models.clinic_room import ClinicRoom
+
+    room = db_session.query(ClinicRoom).filter(ClinicRoom.tenant_id == primary.id).first()
+    service_type = (
+        db_session.query(AppointmentServiceType)
+        .filter(AppointmentServiceType.tenant_id == primary.id)
+        .first()
+    )
+    assert room is not None
+    assert service_type is not None
+    return room, service_type
+
+
+def _delete_appointment_and_dependents(db_session, appointment: Appointment) -> None:
+    """Deletes an appointment along with every row that FK-references it
+    (notification delivery attempts -> messages -> outbox), simulating an
+    operator deleting a seed fixture outright - a real appointment delete
+    would need the same cleanup in production, this is not a test-only
+    shortcut around a real constraint."""
+    from app.models.notification_delivery_attempt import NotificationDeliveryAttempt
+    from app.models.notification_outbox import NotificationOutbox
+
+    message_ids = [
+        row.id
+        for row in db_session.query(NotificationMessage)
+        .filter(NotificationMessage.appointment_id == appointment.id)
+        .all()
+    ]
+    if message_ids:
+        db_session.query(NotificationDeliveryAttempt).filter(
+            NotificationDeliveryAttempt.message_id.in_(message_ids)
+        ).delete(synchronize_session=False)
+        db_session.query(NotificationMessage).filter(
+            NotificationMessage.id.in_(message_ids)
+        ).delete(synchronize_session=False)
+    db_session.query(NotificationOutbox).filter(
+        NotificationOutbox.aggregate_type == "appointment",
+        NotificationOutbox.aggregate_id == appointment.id,
+    ).delete(synchronize_session=False)
+    db_session.delete(appointment)
+    db_session.flush()
+
+
+def test_seed_manual_appointment_for_seeded_patient_does_not_suppress_missing_fixture(db_session):
+    """A manual appointment for a seeded patient, using a DIFFERENT
+    provider/room/service than the seed's own fixture, must not be
+    mistaken for the seed fixture - if the real seed fixture is then
+    deleted, a rerun must still recreate it."""
+    from app.services.appointment_service import AppointmentService
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_context = _owner_context(db_session, primary)
+    ana = _sms_preferring_patient(db_session, primary)
+
+    _room, service_type = _ensure_room_and_service(db_session, primary)
+    appointment_service = AppointmentService(db_session)
+    manual_starts_at = datetime.now(UTC) + timedelta(days=10)
+    manual_appointment = appointment_service.create(
+        owner_context,
+        provider_user_id=owner_context.user_id,
+        room_id=None,  # deliberately different from the seed fixture's Room 1
+        service_type_id=service_type.id,
+        starts_at=manual_starts_at,
+        ends_at=manual_starts_at + timedelta(minutes=30),
+        patient_display_name=None,
+        patient_phone=None,
+        patient_email=None,
+        notes="Manually created via the calendar UI - not a seed fixture.",
+        patient_id=ana.id,
+    )
+    assert manual_appointment.patient_id == ana.id
+
+    seed_fixture = (
+        db_session.query(Appointment)
+        .filter(Appointment.patient_id == ana.id, Appointment.id != manual_appointment.id)
+        .one()
+    )
+    _delete_appointment_and_dependents(db_session, seed_fixture)
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "reconciled"
+    remaining = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).all()
+    assert len(remaining) == 2  # the preserved manual one + the recreated seed fixture
+    assert any(a.id == manual_appointment.id for a in remaining)  # manual one untouched
+
+
+def test_seed_manual_appointment_preserved_unchanged(db_session):
+    """The manually created appointment itself is never modified by a
+    later reconciliation run."""
+    from app.services.appointment_service import AppointmentService
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_context = _owner_context(db_session, primary)
+    ana = _sms_preferring_patient(db_session, primary)
+    _room, service_type = _ensure_room_and_service(db_session, primary)
+
+    manual_starts_at = datetime.now(UTC) + timedelta(days=10)
+    manual_appointment = AppointmentService(db_session).create(
+        owner_context,
+        provider_user_id=owner_context.user_id,
+        room_id=None,  # deliberately different from the seed fixture's Room 1
+        service_type_id=service_type.id,
+        starts_at=manual_starts_at,
+        ends_at=manual_starts_at + timedelta(minutes=30),
+        patient_display_name=None,
+        patient_phone=None,
+        patient_email=None,
+        notes="Manually created via the calendar UI - not a seed fixture.",
+        patient_id=ana.id,
+    )
+    manual_id = manual_appointment.id
+    manual_version_before = manual_appointment.version
+
+    seed(db_session, _test_settings())
+
+    still_present = db_session.query(Appointment).filter(Appointment.id == manual_id).one()
+    assert still_present.version == manual_version_before
+    assert still_present.notes == "Manually created via the calendar UI - not a seed fixture."
+
+
+def test_seed_exact_fixture_present_no_duplicate_on_rerun(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+
+    seed(db_session, _test_settings())
+
+    count = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).count()
+    assert count == 1
+
+
+def test_seed_one_missing_fixture_recreated_others_preserved(db_session):
+    """Deleting ONE patient's seed fixture must recreate only that one -
+    every other patient's fixture (a different seed-managed identity)
+    must remain untouched."""
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    other_appointment_ids_before = {
+        a.id
+        for a in db_session.query(Appointment).filter(Appointment.tenant_id == primary.id).all()
+        if a.patient_id != ana.id
+    }
+    ana_appointment = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    _delete_appointment_and_dependents(db_session, ana_appointment)
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "reconciled"
+    assert result["primary"]["appointments_created"] == 1
+    other_appointment_ids_after = {
+        a.id
+        for a in db_session.query(Appointment).filter(Appointment.tenant_id == primary.id).all()
+        if a.patient_id != ana.id
+    }
+    assert other_appointment_ids_after == other_appointment_ids_before  # untouched
+
+
+def test_seed_rerun_after_time_has_passed_does_not_duplicate_fixture(db_session):
+    """Identity excludes `starts_at` deliberately - simulate "time has
+    moved on" by backdating the existing fixture, then rerun and confirm
+    no duplicate is created (the fixture is still found by provider/room/
+    service, not by its scheduled time)."""
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    from sqlalchemy import update as sa_update
+
+    shifted_starts_at = datetime.now(UTC) + timedelta(days=365)
+    db_session.execute(
+        sa_update(Appointment)
+        .where(Appointment.patient_id == ana.id)
+        .values(starts_at=shifted_starts_at, ends_at=shifted_starts_at + timedelta(minutes=30))
+    )
+    db_session.flush()
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "already_seeded"
+    count = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).count()
+    assert count == 1
+
+
+def test_seed_email_capture_channel_includes_non_sms_preferring_patients(db_session):
+    """At least one EMAIL-captured message belongs to one of the
+    EMAIL-default seeded patients (not exclusively Ana's own appointment,
+    which also legitimately receives an EMAIL copy since her
+    `email_enabled` flag is never disabled - only her `preferred_channel`
+    differs)."""
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    email_messages = (
+        db_session.query(NotificationMessage)
+        .filter(
+            NotificationMessage.tenant_id == primary.id,
+            NotificationMessage.channel == NotificationChannel.EMAIL,
+        )
+        .all()
+    )
+    assert len(email_messages) >= 1
+    assert any(m.patient_id != ana.id for m in email_messages)
+
+
+def test_seed_sms_capture_channel_matches_expected_fixture_patient(db_session):
+    """An SMS row is enqueued for every patient (both channels are always
+    attempted at enqueue time), but only Ana's `sms_enabled` preference
+    lets it actually reach a terminal SENT state through the real
+    dispatch/capture path - every other patient's SMS row is skipped, not
+    sent, since only she has SMS enabled."""
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    sent_sms_messages = (
+        db_session.query(NotificationMessage)
+        .filter(
+            NotificationMessage.tenant_id == primary.id,
+            NotificationMessage.channel == NotificationChannel.SMS,
+            NotificationMessage.status == MessageStatus.SENT,
+        )
+        .all()
+    )
+    assert len(sent_sms_messages) >= 1
+    assert all(m.patient_id == ana.id for m in sent_sms_messages)
+
+
+def test_seed_isolation_tenant_fixture_identity_never_matches_primary(db_session):
+    """The isolation tenant's own appointment fixture (same provider/
+    room/service SHAPE, but a different tenant/patient/room/service ID)
+    is never confused with the primary tenant's fixtures."""
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    isolation = db_session.query(Tenant).filter(Tenant.slug == ISOLATION_TENANT_SLUG).one()
+
+    primary_appointments = (
+        db_session.query(Appointment).filter(Appointment.tenant_id == primary.id).all()
+    )
+    primary_appointment_ids = {a.id for a in primary_appointments}
+    isolation_appointments = (
+        db_session.query(Appointment).filter(Appointment.tenant_id == isolation.id).all()
+    )
+    assert len(isolation_appointments) == 1
+    assert isolation_appointments[0].id not in primary_appointment_ids
+
+
+def test_seed_already_seeded_only_when_all_appointment_fixtures_present(db_session):
+    seed(db_session, _test_settings())
+    result = seed(db_session, _test_settings())
+    assert result["status"] == "already_seeded"
+
+
+def test_seed_reconciled_when_one_appointment_fixture_missing(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    ana_appointment = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    _delete_appointment_and_dependents(db_session, ana_appointment)
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "reconciled"

@@ -144,6 +144,24 @@ unchanged for every real API route) that `app.seed` alone uses, so the
 seed's own single commit/rollback is the only transaction boundary for
 the whole run.
 
+**Stable appointment fixture identity** (same repair cycle): each seeded
+patient's ONE designated appointment is identified by the fixed (room,
+service type) combination the seed always uses for it - never merely
+"does this patient have any appointment at all". A manually created
+appointment for a seeded patient (e.g. testing a different room/service
+by hand through the UI) is never mistaken for the seed's own fixture and
+is never touched by a later reconciliation run; if the seed's own
+fixture is later deleted, a rerun recreates exactly that one, without
+duplicating or disturbing any manually created appointment. Deliberately
+excludes the scheduled time from that identity, since a fixture's
+`starts_at` is always relative to whenever it was actually created - a
+rerun days or weeks later still recognizes the same fixture rather than
+creating a duplicate at a new time. To see the pristine, original seed
+lifecycle states again after testing, reset the environment to a clean
+database (see "Resetting" below) rather than expecting a reseed to
+restore them - reconciliation only ever recreates what is missing, it
+never resets what is present back to its original state.
+
 It never overwrites or deletes an existing row (including never
 resetting an existing account's password — see "Rotation" below), never
 duplicates an account/membership/patient/appointment, and never touches
