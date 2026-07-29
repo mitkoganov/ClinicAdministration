@@ -6,6 +6,25 @@
 import { expect, test } from "@playwright/test";
 import { localDateString } from "../app/lib/calendar-time";
 import { ACCOUNTS, BACKEND_URL } from "./accounts";
+import {
+  appointmentCard,
+  assertPatientVisibleAfterRefresh,
+  cancelAppointmentThroughUi,
+  confirmAppointmentThroughUi,
+  createAppointmentThroughUi,
+  createSyntheticPatientThroughUi,
+  getAllAppointmentNotifications,
+  getAppointmentReminders,
+  getOwnUserId,
+  goToCalendarDay,
+  isActiveNotificationStatus,
+  localDateOffsetInTimezone,
+  rescheduleAppointmentThroughUi,
+  uniqueRunId,
+  waitForReminderState,
+  type ReminderRow,
+  type SyntheticPatient,
+} from "./appointment-lifecycle-helpers";
 
 // The seeded tenant's timezone (see backend/app/core/timezone.py's
 // DEFAULT_TENANT_TIMEZONE, and backend/app/seed.py, which never
@@ -88,6 +107,142 @@ test("OWNER can log in, browse the patient registry, and view appointment notifi
   const appointmentCard = page.locator("li", { has: page.getByText("Sample") }).first();
   await appointmentCard.getByRole("button", { name: "Notifications" }).click();
   await expect(appointmentCard.getByRole("heading", { name: "Notifications", level: 4 })).toBeVisible();
+
+  await page.getByRole("button", { name: "Log out" }).click();
+  await expect(page).toHaveURL(/\/login/, { timeout: 10_000 });
+});
+
+// MED-008 repair cycle (Codex finding): the scenario above only ever
+// browses PRE-SEEDED data - it never proves the actual patient/
+// appointment lifecycle (create, confirm, reschedule, cancel) or the
+// MED-007 reminder invalidation/materialization contract work through
+// the real UI. This scenario drives its own freshly-created, uniquely-
+// named synthetic patient and appointment end to end, using the
+// step names below as this run's structured Playwright evidence (see
+// scripts/convert-playwright-json-to-evidence.ts, which maps each
+// test.step title directly to an owner_* evidence field).
+test("OWNER can create, confirm, reschedule, and cancel an appointment end to end", async ({ page }) => {
+  const runId = uniqueRunId();
+
+  await page.goto("/login");
+  await page.getByLabel("Email").fill(ACCOUNTS.owner.email);
+  await page.getByLabel("Password").fill(ACCOUNTS.owner.password);
+  await page.getByRole("button", { name: "Log in" }).click();
+  await expect(page.getByRole("heading", { name: "Clinic administration" })).toBeVisible({
+    timeout: 15_000,
+  });
+
+  const clinicResponse = await page.request.get(`${BACKEND_URL}/api/v1/clinic`);
+  expect(clinicResponse.ok()).toBeTruthy();
+  const clinic = (await clinicResponse.json()) as { timezone: string };
+  const providerUserId = await getOwnUserId(page);
+
+  let patient!: SyntheticPatient;
+  await test.step("owner_patient_created", async () => {
+    patient = await createSyntheticPatientThroughUi(page, runId);
+    expect(patient.id).toBeTruthy();
+  });
+
+  await test.step("owner_patient_visible_after_refresh", async () => {
+    await assertPatientVisibleAfterRefresh(page, patient);
+  });
+
+  // Booked well past the 60-minute reminder offset (see
+  // reminder_scheduling_service.py's seeded rule) and well within the
+  // 365-day booking horizon - never an arbitrary `Date.now() + N`
+  // offset chosen without regard to availability: the real slot comes
+  // back from the availability engine itself.
+  const initialDate = localDateOffsetInTimezone(clinic.timezone, 1);
+  let appointmentId = "";
+  let initialStartsAt = "";
+  await test.step("owner_appointment_created", async () => {
+    const created = await createAppointmentThroughUi(page, {
+      patient,
+      providerUserId,
+      dateStr: initialDate,
+    });
+    appointmentId = created.id;
+    initialStartsAt = created.starts_at;
+    expect(created.status).toBe("scheduled");
+  });
+
+  await test.step("owner_appointment_confirmed", async () => {
+    await confirmAppointmentThroughUi(page, appointmentId);
+  });
+
+  let initialReminders: ReminderRow[] = [];
+  await test.step("owner_initial_reminder_found", async () => {
+    initialReminders = await waitForReminderState(
+      () => getAppointmentReminders(page, appointmentId),
+      (rows) => rows.length > 0,
+      "expected at least one materialized reminder for the newly created/confirmed appointment",
+    );
+    expect(initialReminders.length).toBeGreaterThan(0);
+    for (const row of initialReminders) {
+      expect(row.status).not.toBe("cancelled");
+    }
+  });
+  const initialReminderIds = new Set(initialReminders.map((r) => r.id));
+
+  const rescheduleDate = localDateOffsetInTimezone(clinic.timezone, 2);
+  await test.step("owner_appointment_rescheduled", async () => {
+    const { startsAt } = await rescheduleAppointmentThroughUi(page, appointmentId, rescheduleDate);
+    expect(startsAt).not.toBe(initialStartsAt);
+  });
+
+  await test.step("owner_old_reminder_invalidated", async () => {
+    await waitForReminderState(
+      () => getAppointmentReminders(page, appointmentId),
+      (rows) => {
+        const oldRows = rows.filter((r) => initialReminderIds.has(r.id));
+        return (
+          oldRows.length === initialReminders.length &&
+          oldRows.every((r) => r.status === "cancelled" && r.cancelled_at !== null)
+        );
+      },
+      "expected every pre-reschedule reminder row to become cancelled with a cancelled_at timestamp",
+    );
+  });
+
+  await test.step("owner_new_reminder_materialized", async () => {
+    const rows = await waitForReminderState(
+      () => getAppointmentReminders(page, appointmentId),
+      (all) => all.some((r) => !initialReminderIds.has(r.id) && r.status !== "cancelled"),
+      "expected at least one new, non-cancelled reminder row distinct from the pre-reschedule set",
+    );
+    const newRows = rows.filter((r) => !initialReminderIds.has(r.id));
+    expect(newRows.length).toBeGreaterThan(0);
+  });
+
+  await test.step("calendar reflects the rescheduled appointment", async () => {
+    await goToCalendarDay(page, rescheduleDate);
+    await expect(appointmentCard(page, appointmentId)).toBeVisible({ timeout: 10_000 });
+    await goToCalendarDay(page, initialDate);
+    await expect(appointmentCard(page, appointmentId)).toHaveCount(0);
+  });
+
+  await test.step("owner_appointment_cancelled", async () => {
+    await goToCalendarDay(page, rescheduleDate);
+    await cancelAppointmentThroughUi(page, appointmentId, `E2E cancellation ${runId}`);
+  });
+
+  await test.step("owner_cancelled_reminders_inactive", async () => {
+    await waitForReminderState(
+      () => getAllAppointmentNotifications(page, appointmentId),
+      (rows) => rows.every((r) => !isActiveNotificationStatus(r.status)),
+      "expected no queued/sending/retry_scheduled notification rows after cancellation",
+    );
+  });
+
+  await test.step("owner_flow_cleanup", async () => {
+    // No destructive DB cleanup - the synthetic patient/appointment stay
+    // in their final CANCELLED state under this run's unique namespace
+    // (see uniqueRunId), so a persistent, repeatedly-run environment
+    // never accumulates colliding fixtures across runs.
+    await expect(appointmentCard(page, appointmentId).getByTestId("appointment-status")).toHaveText(
+      "cancelled",
+    );
+  });
 
   await page.getByRole("button", { name: "Log out" }).click();
   await expect(page).toHaveURL(/\/login/, { timeout: 10_000 });

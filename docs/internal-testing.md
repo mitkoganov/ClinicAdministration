@@ -339,6 +339,25 @@ hardcoded offset would predict; looking the real date up means this
 scenario keeps passing without requiring a destructive reset just
 because time has passed.
 
+A second OWNER scenario (MED-008 repair cycle, Codex finding: the flow
+above only ever browses pre-seeded data, never the actual product
+workflow) drives its own freshly-created, uniquely-named synthetic
+patient and appointment through the real UI end to end: create, confirm,
+reschedule (asserting the pre-reschedule reminder is invalidated and a
+new one materializes, per the "Seeding synthetic data" reminder contract
+above), and cancel (asserting no active reminder remains). Every fixture
+is namespaced by a per-run id (see `e2e/appointment-lifecycle-helpers.ts`'s
+`uniqueRunId`), so repeated runs against a persistent environment never
+collide; the final CANCELLED record is left in place rather than
+destructively deleted. Each lifecycle phase is recorded as a named
+Playwright `test.step` (`owner_patient_created`, `owner_appointment_created`,
+… `owner_flow_cleanup`) and mapped one-to-one into
+`playwright-validation.md`'s machine-readable summary by
+`frontend/scripts/convert-playwright-json-to-evidence.ts` - a step that
+never ran (spec missing, or the test aborted early) reports `NOT_RUN`,
+never a fabricated `PASS`, and the overall Playwright result is never
+`PASS` unless every one of those fields is.
+
 ## Stopping / restarting / persistence
 
 ```

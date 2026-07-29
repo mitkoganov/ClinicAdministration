@@ -84,7 +84,7 @@ export default function PatientsPage() {
           Show archived only
         </label>
         {canCreate && (
-          <button type="button" onClick={() => setShowCreateForm((v) => !v)}>
+          <button type="button" data-testid="patient-create-button" onClick={() => setShowCreateForm((v) => !v)}>
             {showCreateForm ? "Close" : "New patient"}
           </button>
         )}
@@ -115,7 +115,7 @@ export default function PatientsPage() {
             </thead>
             <tbody>
               {state.patients.map((p) => (
-                <tr key={p.id}>
+                <tr key={p.id} data-testid="patient-row" data-patient-id={p.id}>
                   <td>
                     <Link href={`/patients/${p.id}`}>{p.patient_number}</Link>
                   </td>
@@ -195,10 +195,10 @@ function CreatePatientForm({ onCreated }: { onCreated: (patient: Patient) => voi
         </p>
       )}
       <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.5rem" }}>
-        <input value={firstName} onChange={(e) => setFirstName(e.target.value)} placeholder="First name" style={{ padding: "0.25rem" }} />
-        <input value={lastName} onChange={(e) => setLastName(e.target.value)} placeholder="Last name" style={{ padding: "0.25rem" }} />
-        <input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="Phone" style={{ padding: "0.25rem" }} />
-        <input value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Email" style={{ padding: "0.25rem" }} />
+        <input data-testid="patient-form-first-name" value={firstName} onChange={(e) => setFirstName(e.target.value)} placeholder="First name" style={{ padding: "0.25rem" }} />
+        <input data-testid="patient-form-last-name" value={lastName} onChange={(e) => setLastName(e.target.value)} placeholder="Last name" style={{ padding: "0.25rem" }} />
+        <input data-testid="patient-form-phone" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="Phone" style={{ padding: "0.25rem" }} />
+        <input data-testid="patient-form-email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Email" style={{ padding: "0.25rem" }} />
         <input type="date" value={dateOfBirth} onChange={(e) => setDateOfBirth(e.target.value)} />
       </div>
       {duplicateOverride && (
@@ -206,7 +206,7 @@ function CreatePatientForm({ onCreated }: { onCreated: (patient: Patient) => voi
           A likely duplicate was found. Submitting again will create the patient anyway (override recorded).
         </p>
       )}
-      <button type="submit" disabled={submitting || !firstName.trim() || !lastName.trim()}>
+      <button type="submit" data-testid="patient-submit" disabled={submitting || !firstName.trim() || !lastName.trim()}>
         {submitting ? "Creating…" : duplicateOverride ? "Create anyway" : "Create"}
       </button>
       {error && !duplicateOverride && <p role="alert">{error}</p>}

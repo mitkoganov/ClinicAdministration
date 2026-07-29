@@ -191,9 +191,21 @@ class AppointmentService:
         "an appointment.cancelled outbox row may itself be enqueued"
         policy intentionally cancelling every still-pending notification
         for an appointment that will never happen. Never used by
-        reschedule/complete/no_show - see `_cancel_pending_reminders`."""
-        self._notification_outbox_repo.cancel_pending_for_aggregate(
+        reschedule/complete/no_show - see `_cancel_pending_reminders`.
+
+        Also synchronizes the linked `NotificationMessage` rows (MED-008
+        repair cycle finding: this previously cancelled only the outbox -
+        the worker's own dispatch/claim record - leaving the exposed
+        history/audit view, which every `GET .../notifications` caller
+        actually reads, at a stale QUEUED forever after a cancellation.
+        Mirrors `_cancel_pending_reminders`'s own established pattern
+        exactly, via the same allowlisted, non-clobbering
+        `cancel_by_outbox_ids`)."""
+        cancelled_outbox_rows = self._notification_outbox_repo.cancel_pending_for_aggregate(
             appointment.tenant_id, "appointment", appointment.id
+        )
+        self._notification_message_repo.cancel_by_outbox_ids(
+            [row.id for row in cancelled_outbox_rows]
         )
 
     def _cancel_pending_reminders(self, appointment: Appointment) -> None:
