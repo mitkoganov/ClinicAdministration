@@ -667,17 +667,28 @@ def test_seed_reconciles_missing_captured_message_for_a_channel(db_session):
     creates missing tenants/accounts/memberships/scheduling-records/
     patients/appointments, not a re-send of an already-terminal
     message)."""
+    from app.models.notification_delivery_attempt import NotificationDeliveryAttempt
+
     seed(db_session, _test_settings())
     primary = _primary_tenant(db_session)
+    # Every seeded patient gets an SMS row enqueued (both channels are
+    # always attempted at enqueue time), but only one actually reaches a
+    # terminal SENT state through the real dispatch/capture path - filter
+    # on that status explicitly rather than relying on an unordered
+    # `.first()`, which could otherwise grab a different patient's
+    # never-dispatched SMS row (no delivery attempt to delete first).
     sms_message = (
         db_session.query(NotificationMessage)
         .filter(
             NotificationMessage.tenant_id == primary.id,
             NotificationMessage.channel == NotificationChannel.SMS,
+            NotificationMessage.status == MessageStatus.SENT,
         )
-        .first()
+        .one()
     )
-    assert sms_message is not None
+    db_session.query(NotificationDeliveryAttempt).filter(
+        NotificationDeliveryAttempt.message_id == sms_message.id
+    ).delete(synchronize_session=False)
     db_session.delete(sms_message)
     db_session.flush()
 
