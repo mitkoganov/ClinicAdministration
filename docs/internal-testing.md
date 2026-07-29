@@ -329,6 +329,16 @@ Covers the core OWNER flow, role-boundary enforcement (backend-checked,
 not just hidden buttons), tenant isolation, and CSRF/session rejection.
 See `frontend/e2e/`.
 
+The core OWNER flow discovers Boyan Sample's actual seeded appointment
+date through the same authenticated session's API (Codex repair finding,
+MED-008 repair cycle 7) - it never assumes a fixed `Date.now() + 5 days`
+offset. On a persistent environment that has been running for a while,
+the seed's own future-window reconciliation (see "Seeding synthetic
+data" above) may have moved that appointment to a different day than a
+hardcoded offset would predict; looking the real date up means this
+scenario keeps passing without requiring a destructive reset just
+because time has passed.
+
 ## Stopping / restarting / persistence
 
 ```

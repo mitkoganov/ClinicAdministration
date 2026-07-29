@@ -47,6 +47,56 @@ function testLocalDateStringUsesTargetTimezoneNotUtc(): void {
   assertEqual(date, "2026-01-06", "local date must reflect the target timezone, not UTC");
 }
 
+function testLocalDateStringForSeedAnchorOffsetsAcrossMonthBoundary(): void {
+  // Models the seed's own deterministic future-fixture anchor (MED-008
+  // repair cycle 7, backend/app/seed.py's `_deterministic_future_slot`):
+  // 09:00 UTC on a given day, at fixture-specific day offsets of +3/+5/
+  // +9 days, must resolve to the SAME calendar day in Europe/Sofia
+  // regardless of month boundary - 09:00 UTC is always well clear of a
+  // Sofia local-midnight crossing (Sofia is always UTC+2 or UTC+3, so
+  // 09:00 UTC becomes 11:00 or 12:00 local, mid-day).
+  assertEqual(
+    localDateString("2026-01-29T09:00:00+00:00", "Europe/Sofia"),
+    "2026-01-29",
+    "+3-day-style offset just before a month boundary must stay on the same local day",
+  );
+  assertEqual(
+    localDateString("2026-01-31T09:00:00+00:00", "Europe/Sofia"),
+    "2026-01-31",
+    "+5-day-style offset landing exactly on the last day of the month must resolve correctly",
+  );
+  assertEqual(
+    localDateString("2026-02-04T09:00:00+00:00", "Europe/Sofia"),
+    "2026-02-04",
+    "+9-day-style offset crossing into the next month must resolve to the correct new-month day",
+  );
+}
+
+function testLocalDateStringForSeedAnchorAcrossYearBoundary(): void {
+  assertEqual(
+    localDateString("2025-12-30T09:00:00+00:00", "Europe/Sofia"),
+    "2025-12-30",
+    "a seed-anchor timestamp just before a year boundary must stay in the old year",
+  );
+  assertEqual(
+    localDateString("2026-01-02T09:00:00+00:00", "Europe/Sofia"),
+    "2026-01-02",
+    "a seed-anchor timestamp just after a year boundary must resolve into the new year",
+  );
+}
+
+function testLocalDateStringForSeedAnchorAcrossDstTransition(): void {
+  // The Europe/Sofia spring-forward transition (last Sunday of March)
+  // moves clocks from UTC+2 to UTC+3 at 03:00 local - a 09:00 UTC
+  // seed-anchor timestamp on that exact day must still resolve to the
+  // correct local calendar day under the NEW (post-transition) offset.
+  assertEqual(
+    localDateString("2026-03-29T09:00:00+00:00", "Europe/Sofia"),
+    "2026-03-29",
+    "a seed-anchor timestamp on the DST spring-forward day must still resolve to that same local day",
+  );
+}
+
 function testFormatTimeRangeRendersBothEndsInTargetTimezone(): void {
   const range = formatTimeRange(
     "2026-07-24T09:00:00+00:00",
@@ -148,6 +198,18 @@ const checks: Array<[string, () => void]> = [
   ["parseInstant rejects garbage", testParseInstantRejectsGarbage],
   ["parseInstant accepts offset-aware ISO", testParseInstantAcceptsOffsetAwareIso],
   ["localDateString uses target timezone, not UTC", testLocalDateStringUsesTargetTimezoneNotUtc],
+  [
+    "localDateString for seed-anchor offsets across a month boundary",
+    testLocalDateStringForSeedAnchorOffsetsAcrossMonthBoundary,
+  ],
+  [
+    "localDateString for a seed-anchor timestamp across a year boundary",
+    testLocalDateStringForSeedAnchorAcrossYearBoundary,
+  ],
+  [
+    "localDateString for a seed-anchor timestamp across a DST transition",
+    testLocalDateStringForSeedAnchorAcrossDstTransition,
+  ],
   ["formatTimeRange renders both ends in target timezone", testFormatTimeRangeRendersBothEndsInTargetTimezone],
   ["addDays handles month boundary", testAddDaysHandlesMonthBoundary],
   ["addDays handles negative across year boundary", testAddDaysHandlesNegativeAcrossYearBoundary],
