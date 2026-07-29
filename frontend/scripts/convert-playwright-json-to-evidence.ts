@@ -15,8 +15,14 @@ import { dirname } from "node:path";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
+export interface PlaywrightStep {
+  title: string;
+  error?: unknown;
+}
+
 export interface PlaywrightTestResult {
   status: string;
+  steps?: PlaywrightStep[];
 }
 
 export interface PlaywrightTest {
@@ -64,11 +70,50 @@ export function specOutcome(spec: PlaywrightSpec): "PASS" | "FAIL" | "SKIPPED" {
   return "PASS";
 }
 
+export function findSpec(
+  specs: PlaywrightSpec[],
+  fileIncludes: string,
+  titleIncludes: string,
+): PlaywrightSpec | undefined {
+  return specs.find((s) => s.file.includes(fileIncludes) && s.title.includes(titleIncludes));
+}
+
 export function findOutcome(specs: PlaywrightSpec[], fileIncludes: string, titleIncludes: string): string {
-  const match = specs.find(
-    (s) => s.file.includes(fileIncludes) && s.title.includes(titleIncludes),
-  );
+  const match = findSpec(specs, fileIncludes, titleIncludes);
   return match ? specOutcome(match) : "NOT_RUN";
+}
+
+// MED-008 repair cycle (Codex finding): the OWNER lifecycle scenario
+// records one test.step() per required patient/appointment lifecycle
+// phase (see e2e/owner-core-flow.spec.ts) - this maps those step
+// titles directly to evidence fields, one PASS/FAIL/NOT_RUN per field,
+// never a single hardcoded PASS for the whole flow. A step that never
+// ran (missing spec, or the test aborted before reaching it) reports
+// NOT_RUN, the same convention the existing per-role flow fields above
+// already use.
+export const OWNER_LIFECYCLE_STEP_FIELDS = [
+  "owner_patient_created",
+  "owner_appointment_created",
+  "owner_appointment_confirmed",
+  "owner_initial_reminder_found",
+  "owner_appointment_rescheduled",
+  "owner_old_reminder_invalidated",
+  "owner_new_reminder_materialized",
+  "owner_appointment_cancelled",
+  "owner_cancelled_reminders_inactive",
+  "owner_flow_cleanup",
+] as const;
+
+export function ownerLifecycleStepOutcomes(spec: PlaywrightSpec | undefined): Record<string, string> {
+  const outcomes: Record<string, string> = {};
+  for (const field of OWNER_LIFECYCLE_STEP_FIELDS) outcomes[field] = "NOT_RUN";
+  if (!spec) return outcomes;
+  const allSteps = spec.tests.flatMap((t) => t.results.flatMap((r) => r.steps ?? []));
+  for (const field of OWNER_LIFECYCLE_STEP_FIELDS) {
+    const step = allSteps.find((s) => s.title === field);
+    if (step) outcomes[field] = step.error ? "FAIL" : "PASS";
+  }
+  return outcomes;
 }
 
 function main(): void {
@@ -101,6 +146,9 @@ function main(): void {
     session_rejection: "NOT_RUN",
   };
   const baseUrl = process.env.PLAYWRIGHT_BASE_URL ?? "http://localhost:3000";
+  let ownerLifecycleOutcomes: Record<string, string> = Object.fromEntries(
+    OWNER_LIFECYCLE_STEP_FIELDS.map((f) => [f, "NOT_RUN"]),
+  );
 
   if (existsSync(jsonPath)) {
     const report: PlaywrightJsonReport = JSON.parse(readFileSync(jsonPath, "utf8"));
@@ -125,6 +173,21 @@ function main(): void {
         : "NOT_RUN";
     flows.csrf = findOutcome(specs, "csrf-and-session", "CSRF token is rejected");
     flows.session_rejection = findOutcome(specs, "csrf-and-session", "unauthenticated request is rejected");
+
+    const ownerLifecycleSpec = findSpec(
+      specs,
+      "owner-core-flow",
+      "create, confirm, reschedule, and cancel",
+    );
+    ownerLifecycleOutcomes = ownerLifecycleStepOutcomes(ownerLifecycleSpec);
+    // The whole-suite PASS is never true unless the owner lifecycle
+    // ACTUALLY ran and every one of its steps passed - a suite where
+    // every OTHER test passes but this spec is missing/incomplete must
+    // never be reported as a clean PASS (the exact gap this repair
+    // cycle exists to close).
+    if (Object.values(ownerLifecycleOutcomes).some((v) => v !== "PASS")) {
+      overallResult = "FAIL";
+    }
   }
 
   const lines: string[] = [];
@@ -143,6 +206,9 @@ function main(): void {
   lines.push(`tests_skipped: ${testsSkipped}`);
   for (const [key, value] of Object.entries(flows)) {
     lines.push(`${key}: ${value}`);
+  }
+  for (const field of OWNER_LIFECYCLE_STEP_FIELDS) {
+    lines.push(`${field}: ${ownerLifecycleOutcomes[field]}`);
   }
   lines.push(`overall_result: ${overallResult}`);
   lines.push(`completed_at_utc: ${completedAtUtc}`);

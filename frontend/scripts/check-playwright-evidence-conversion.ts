@@ -13,8 +13,12 @@
 import {
   collectSpecs,
   findOutcome,
+  findSpec,
+  ownerLifecycleStepOutcomes,
+  OWNER_LIFECYCLE_STEP_FIELDS,
   specOutcome,
   type PlaywrightSpec,
+  type PlaywrightStep,
   type PlaywrightSuite,
 } from "./convert-playwright-json-to-evidence.ts";
 
@@ -110,6 +114,68 @@ function testFindOutcomePropagatesFailure(): void {
   );
 }
 
+function makeSpecWithSteps(file: string, title: string, steps: PlaywrightStep[]): PlaywrightSpec {
+  return {
+    file,
+    title,
+    tests: [{ expectedStatus: "passed", results: [{ status: "passed", steps }] }],
+  };
+}
+
+// MED-008 repair cycle (Codex finding): the OWNER lifecycle spec's
+// test.step() titles map directly to evidence fields - these checks
+// pin that mapping down without needing a live Playwright/browser run.
+
+function testOwnerLifecycleOutcomesAllPassWhenEveryStepRanCleanly(): void {
+  const steps: PlaywrightStep[] = OWNER_LIFECYCLE_STEP_FIELDS.map((title) => ({ title }));
+  const spec = makeSpecWithSteps("e2e/owner-core-flow.spec.ts", "create, confirm, reschedule, and cancel", steps);
+  const outcomes = ownerLifecycleStepOutcomes(spec);
+  for (const field of OWNER_LIFECYCLE_STEP_FIELDS) {
+    assertEqual(outcomes[field], "PASS", `${field} must be PASS when its step ran with no error`);
+  }
+}
+
+function testOwnerLifecycleOutcomesReportFailForAnErroredStep(): void {
+  const steps: PlaywrightStep[] = OWNER_LIFECYCLE_STEP_FIELDS.map((title) =>
+    title === "owner_appointment_rescheduled" ? { title, error: { message: "boom" } } : { title },
+  );
+  const spec = makeSpecWithSteps("e2e/owner-core-flow.spec.ts", "create, confirm, reschedule, and cancel", steps);
+  const outcomes = ownerLifecycleStepOutcomes(spec);
+  assertEqual(outcomes.owner_appointment_rescheduled, "FAIL", "an errored step must report FAIL, never PASS");
+  assertEqual(outcomes.owner_appointment_confirmed, "PASS", "an unrelated step's outcome must be unaffected");
+}
+
+function testOwnerLifecycleOutcomesReportNotRunForAMissingStep(): void {
+  // The test aborted before reaching the cancellation phase - only the
+  // steps that actually executed are present in Playwright's own step
+  // list.
+  const ranFields = OWNER_LIFECYCLE_STEP_FIELDS.slice(0, 4);
+  const steps: PlaywrightStep[] = ranFields.map((title) => ({ title }));
+  const spec = makeSpecWithSteps("e2e/owner-core-flow.spec.ts", "create, confirm, reschedule, and cancel", steps);
+  const outcomes = ownerLifecycleStepOutcomes(spec);
+  for (const field of ranFields) {
+    assertEqual(outcomes[field], "PASS", `${field} ran and must be PASS`);
+  }
+  for (const field of OWNER_LIFECYCLE_STEP_FIELDS.slice(4)) {
+    assertEqual(outcomes[field], "NOT_RUN", `${field} never ran and must be NOT_RUN, never a fabricated PASS`);
+  }
+}
+
+function testOwnerLifecycleOutcomesAllNotRunWhenSpecMissing(): void {
+  const outcomes = ownerLifecycleStepOutcomes(undefined);
+  for (const field of OWNER_LIFECYCLE_STEP_FIELDS) {
+    assertEqual(outcomes[field], "NOT_RUN", `${field} must be NOT_RUN when the owner lifecycle spec did not run at all`);
+  }
+}
+
+function testFindSpecMatchesByFileAndTitleSubstring(): void {
+  const specs = [
+    makeSpec("e2e/owner-core-flow.spec.ts", "create, confirm, reschedule, and cancel an appointment end to end", "passed"),
+  ];
+  const spec = findSpec(specs, "owner-core-flow", "create, confirm, reschedule, and cancel");
+  assertEqual(spec !== undefined, true, "findSpec must locate the owner lifecycle spec by file+title substring");
+}
+
 const checks: Array<() => void> = [
   testSpecOutcomePassed,
   testSpecOutcomeFailed,
@@ -120,6 +186,11 @@ const checks: Array<() => void> = [
   testFindOutcomeMatchesByFileAndTitle,
   testFindOutcomeReturnsNotRunWhenAbsent,
   testFindOutcomePropagatesFailure,
+  testOwnerLifecycleOutcomesAllPassWhenEveryStepRanCleanly,
+  testOwnerLifecycleOutcomesReportFailForAnErroredStep,
+  testOwnerLifecycleOutcomesReportNotRunForAMissingStep,
+  testOwnerLifecycleOutcomesAllNotRunWhenSpecMissing,
+  testFindSpecMatchesByFileAndTitleSubstring,
 ];
 
 let failures = 0;
