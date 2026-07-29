@@ -60,7 +60,7 @@ from app.core.config import Settings, get_settings
 from app.core.passwords import InvalidPasswordError, hash_password, validate_password_policy
 from app.core.tenant_context import TenantContext
 from app.db.session import SessionLocal
-from app.models.appointment import Appointment
+from app.models.appointment import Appointment, AppointmentStatus
 from app.models.appointment_service_type import AppointmentServiceType, ServiceTypeStatus
 from app.models.clinic_room import ClinicRoom, ClinicRoomStatus
 from app.models.membership import MembershipRole, MembershipStatus, TenantMembership
@@ -530,6 +530,85 @@ def _ensure_patient(
     return patient, True
 
 
+# --- Temporal contract for future-managed seed appointment fixtures
+# (Codex repair finding, MED-008 repair cycle 7) - only SCHEDULED/
+# CONFIRMED fixtures are "future-managed": their entire purpose (a live
+# demo of an upcoming appointment, plus the reminder rows due against
+# it) requires a genuinely future `starts_at`, so on a long-lived
+# persistent environment they must be reconciled back into a valid
+# future window on every seed run, not merely matched by stable
+# identity and left as-is. CANCELLED/COMPLETED/NO_SHOW fixtures are
+# "historical" by design (see the transition handling in
+# `_ensure_appointment` below, which explicitly backdates COMPLETED/
+# NO_SHOW at creation time) and are NEVER moved forward - this matches
+# `AppointmentService._RESCHEDULABLE_STATUSES` (SCHEDULED/CONFIRMED
+# only) exactly, so an operator who has manually transitioned a fixture
+# to any other status is never overridden: the service itself would
+# reject rescheduling it anyway, but the check below avoids ever
+# attempting that call in the first place.
+_FUTURE_MANAGED_STATUSES = frozenset({AppointmentStatus.SCHEDULED, AppointmentStatus.CONFIRMED})
+# A future-managed fixture must sit at least 24 hours and at most 30
+# days ahead of "now" to still count as demo-ready: below the minimum, a
+# live demo session could watch it slide into the past mid-session;
+# above the maximum, it would never appear on any reasonably-scoped
+# calendar view. Both bounds are timezone-aware UTC `datetime`
+# comparisons (never a bare calendar-date comparison, which would wrongly
+# treat 23:59 today and 00:01 tomorrow as "a day apart").
+_MIN_FUTURE_WINDOW = timedelta(hours=24)
+_MAX_FUTURE_WINDOW = timedelta(days=30)
+
+
+def _is_future_fixture_stale(appointment: Appointment) -> bool:
+    now = datetime.now(UTC)
+    return not (now + _MIN_FUTURE_WINDOW <= appointment.starts_at <= now + _MAX_FUTURE_WINDOW)
+
+
+def _deterministic_future_slot(
+    *, minutes_ahead: int, duration: timedelta
+) -> tuple[datetime, datetime]:
+    """Deterministic UTC anchor - the next UTC day boundary at 09:00,
+    plus the fixture's own day offset (derived from the same fixed
+    `minutes_ahead` spec value used at initial creation - see
+    `_PRIMARY_PATIENT_SPECS`) - never raw seconds from the current
+    execution instant, so repeated seed runs on the same calendar day
+    converge on the exact same target instead of drifting a few seconds
+    apart every run."""
+    day_offset = max(minutes_ahead // (60 * 24), 1)
+    anchor = (datetime.now(UTC) + timedelta(days=1)).replace(
+        hour=9, minute=0, second=0, microsecond=0
+    )
+    starts_at = anchor + timedelta(days=day_offset - 1)
+    ends_at = starts_at + duration
+    return starts_at, ends_at
+
+
+def _reschedule_stale_future_fixture(
+    appointment_service: AppointmentService,
+    context: TenantContext,
+    appointment: Appointment,
+    *,
+    minutes_ahead: int,
+) -> Appointment:
+    """Moves the EXACT seed fixture forward via the real `reschedule()`
+    service call (never a raw UPDATE) - this correctly invalidates its
+    stale pending reminders and materializes fresh ones against the new
+    time, per the same MED-007 reminder-invalidation contract every
+    other reschedule already follows (see `AppointmentService.
+    reschedule`'s own docstring). Preserves the fixture's stable
+    identity, its duration, and its current status - only `starts_at`/
+    `ends_at` change."""
+    duration = appointment.ends_at - appointment.starts_at
+    starts_at, ends_at = _deterministic_future_slot(minutes_ahead=minutes_ahead, duration=duration)
+    return appointment_service.reschedule(
+        context,
+        appointment.id,
+        appointment.version,
+        starts_at=starts_at,
+        ends_at=ends_at,
+        commit=False,
+    )
+
+
 def _ensure_appointment(
     appointment_service: AppointmentService,
     patient_service: PatientService,
@@ -543,7 +622,7 @@ def _ensure_appointment(
     minutes_ahead: int,
     notes: str,
     transition: str,
-) -> tuple[Any, bool]:
+) -> tuple[Any, bool, bool]:
     """Natural key (Codex repair finding, MED-008 repair cycle 6): the
     (patient, room, service type) combination the seed always uses for
     this patient's ONE designated fixture appointment - never merely
@@ -570,7 +649,13 @@ def _ensure_appointment(
     recognize the SAME fixture rather than creating a duplicate at a new
     time - no schema change/migration and no patient-visible `notes`
     marker are used, per this task's explicit constraints; every field
-    used here already exists and is never shown to patients."""
+    used here already exists and is never shown to patients.
+
+    Returns `(appointment, created, rescheduled)` - `rescheduled` is
+    `True` only when an existing, otherwise-untouched fixture was moved
+    forward because it had drifted stale (see the temporal contract
+    above `_ensure_appointment`); `created` and `rescheduled` are never
+    both `True` at once."""
     existing_appts, _total = patient_service.list_appointments(
         context, patient_id, limit=50, offset=0
     )
@@ -583,7 +668,14 @@ def _ensure_appointment(
         None,
     )
     if seed_fixture is not None:
-        return seed_fixture, False
+        if seed_fixture.status in _FUTURE_MANAGED_STATUSES and _is_future_fixture_stale(
+            seed_fixture
+        ):
+            rescheduled_fixture = _reschedule_stale_future_fixture(
+                appointment_service, context, seed_fixture, minutes_ahead=minutes_ahead
+            )
+            return rescheduled_fixture, False, True
+        return seed_fixture, False, False
 
     now = datetime.now(UTC)
     starts_at = now + timedelta(minutes=minutes_ahead)
@@ -633,7 +725,7 @@ def _ensure_appointment(
         appointment = appointment_service.no_show(context, appointment.id, 1, commit=False)
     # transition == "scheduled": no further transition - stays SCHEDULED.
 
-    return appointment, True
+    return appointment, True, False
 
 
 # (first, last, suffix, email, minutes_ahead, transition, notes) for each
@@ -779,6 +871,7 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
 
     patients_created = 0
     appointments_created = 0
+    appointments_rescheduled = 0
     channel_preferences_created = 0
     existing_patient_preferences_preserved = 0
     appt_ids: dict[str, str] = {}
@@ -811,7 +904,7 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
             channel_preferences_created += 1
         else:
             existing_patient_preferences_preserved += 1
-        appointment, appointment_created = _ensure_appointment(
+        appointment, appointment_created, appointment_rescheduled = _ensure_appointment(
             appointment_service,
             patient_service,
             db,
@@ -826,6 +919,8 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
         )
         if appointment_created:
             appointments_created += 1
+        if appointment_rescheduled:
+            appointments_rescheduled += 1
         appt_ids[transition] = str(appointment.id)
 
     # Materialize at least one real, captured notification example per
@@ -880,6 +975,7 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
             tenant_sms_enabled_created,
             patients_created > 0,
             appointments_created > 0,
+            appointments_rescheduled > 0,
             channel_preferences_created > 0,
         ]
     )
@@ -899,6 +995,7 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
         "existing_tenant_settings_preserved": existing_tenant_settings_preserved,
         "patients_created": patients_created,
         "appointments_created": appointments_created,
+        "appointments_rescheduled": appointments_rescheduled,
         "channel_preferences_created": channel_preferences_created,
         "existing_patient_preferences_preserved": existing_patient_preferences_preserved,
         "appointments": {
@@ -973,7 +1070,7 @@ def _reconcile_isolation_tenant(db: Session, passwords: dict[str, str] | None) -
         date_of_birth=date(1985, 5, 5),
         notes="Isolation-tenant-only synthetic patient - never referenced by any other scenario.",
     )
-    appointment, appointment_created = _ensure_appointment(
+    appointment, appointment_created, appointment_rescheduled = _ensure_appointment(
         appointment_service,
         patient_service,
         db,
@@ -997,6 +1094,7 @@ def _reconcile_isolation_tenant(db: Session, passwords: dict[str, str] | None) -
             schedules_created > 0,
             patient_created,
             appointment_created,
+            appointment_rescheduled,
         ]
     )
 
@@ -1012,6 +1110,7 @@ def _reconcile_isolation_tenant(db: Session, passwords: dict[str, str] | None) -
         "schedules_created": schedules_created,
         "patient_created": patient_created,
         "appointment_created": appointment_created,
+        "appointment_rescheduled": appointment_rescheduled,
         "patient_id": str(patient.id),
         "appointment_id": str(appointment.id),
         "created_any": created_any,
@@ -1123,6 +1222,9 @@ def main() -> int:
     reminder_rules_created = primary["reminder_rules_created"]
     patients_created = primary["patients_created"] + int(isolation["patient_created"])
     appointments_created = primary["appointments_created"] + int(isolation["appointment_created"])
+    appointments_rescheduled = primary["appointments_rescheduled"] + int(
+        isolation["appointment_rescheduled"]
+    )
     # Per-channel evidence (Codex repair finding, MED-008 repair cycle) -
     # counts and a channel-ready boolean only, never a destination/body/
     # subject/phone/email/ciphertext/password.
@@ -1140,6 +1242,7 @@ def main() -> int:
         f"service_types_created={service_types_created} schedules_created={schedules_created} "
         f"reminder_rules_created={reminder_rules_created} patients_created={patients_created} "
         f"appointments_created={appointments_created} "
+        f"appointments_rescheduled={appointments_rescheduled} "
         f"channels_required={channels_required} channels_ready={channels_ready} "
         f"email_messages_captured={primary['email_messages_captured']} "
         f"sms_messages_captured={primary['sms_messages_captured']} "

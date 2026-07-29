@@ -1500,15 +1500,17 @@ def test_seed_one_missing_fixture_recreated_others_preserved(db_session):
 
 def test_seed_rerun_after_time_has_passed_does_not_duplicate_fixture(db_session):
     """Identity excludes `starts_at` deliberately - simulate "time has
-    moved on" by backdating the existing fixture, then rerun and confirm
-    no duplicate is created (the fixture is still found by provider/room/
-    service, not by its scheduled time)."""
+    moved on" by shifting the existing fixture to a different time still
+    within the valid future window, then rerun and confirm no duplicate
+    is created (the fixture is still found by provider/room/service, not
+    by its scheduled time) and it is not treated as stale (see the
+    separate temporal-reconciliation tests for the stale case)."""
     seed(db_session, _test_settings())
     primary = _primary_tenant(db_session)
     ana = _sms_preferring_patient(db_session, primary)
     from sqlalchemy import update as sa_update
 
-    shifted_starts_at = datetime.now(UTC) + timedelta(days=365)
+    shifted_starts_at = datetime.now(UTC) + timedelta(days=10)
     db_session.execute(
         sa_update(Appointment)
         .where(Appointment.patient_id == ana.id)
@@ -1601,3 +1603,402 @@ def test_seed_reconciled_when_one_appointment_fixture_missing(db_session):
     result = seed(db_session, _test_settings())
 
     assert result["status"] == "reconciled"
+
+
+# --- Temporal contract for future-managed seed appointment fixtures
+# (Codex repair finding, MED-008 repair cycle 7) -- SCHEDULED/CONFIRMED
+# fixtures must stay within a valid future window (>= 24h, <= 30 days)
+# on every seed rerun on a long-lived persistent environment; CANCELLED/
+# COMPLETED/NO_SHOW fixtures are historical and must never be moved.
+
+
+def _age_appointment(db_session, appointment: Appointment, *, new_starts_at: datetime) -> None:
+    from sqlalchemy import update as sa_update
+
+    duration = appointment.ends_at - appointment.starts_at
+    db_session.execute(
+        sa_update(Appointment)
+        .where(Appointment.id == appointment.id)
+        .values(starts_at=new_starts_at, ends_at=new_starts_at + duration)
+    )
+    db_session.flush()
+    db_session.expire(appointment)
+
+
+def _boyan(db_session, primary: Tenant) -> Patient:
+    return (
+        db_session.query(Patient)
+        .filter(
+            Patient.tenant_id == primary.id, Patient.email == "boyan.sample@patients.example.test"
+        )
+        .one()
+    )
+
+
+def _named_patient(db_session, primary: Tenant, email: str) -> Patient:
+    return (
+        db_session.query(Patient)
+        .filter(Patient.tenant_id == primary.id, Patient.email == email)
+        .one()
+    )
+
+
+def test_seed_creates_scheduled_fixture_in_valid_future_window(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    appt = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    now = datetime.now(UTC)
+    assert now + timedelta(hours=24) <= appt.starts_at <= now + timedelta(days=30)
+    assert appt.status == AppointmentStatus.SCHEDULED
+
+
+def test_seed_creates_confirmed_fixture_in_valid_future_window(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    boyan = _boyan(db_session, primary)
+    appt = db_session.query(Appointment).filter(Appointment.patient_id == boyan.id).one()
+    now = datetime.now(UTC)
+    assert now + timedelta(hours=24) <= appt.starts_at <= now + timedelta(days=30)
+    assert appt.status == AppointmentStatus.CONFIRMED
+
+
+def test_seed_future_fixture_inside_valid_window_remains_unchanged(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    appt_before = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    appt_id_before = appt_before.id
+    starts_at_before = appt_before.starts_at
+    version_before = appt_before.version
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "already_seeded"
+    appt_after = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    assert appt_after.id == appt_id_before
+    assert appt_after.starts_at == starts_at_before
+    assert appt_after.version == version_before
+
+
+def test_seed_fixture_below_minimum_future_threshold_is_moved_forward(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    appt = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    original_id = appt.id
+    _age_appointment(db_session, appt, new_starts_at=datetime.now(UTC) + timedelta(hours=1))
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "reconciled"
+    assert result["primary"]["appointments_rescheduled"] == 1
+    moved = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    now = datetime.now(UTC)
+    assert now + timedelta(hours=24) <= moved.starts_at <= now + timedelta(days=30)
+    assert moved.id == original_id
+
+
+def test_seed_fixture_in_the_past_is_moved_forward(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    appt = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    original_id = appt.id
+    _age_appointment(db_session, appt, new_starts_at=datetime.now(UTC) - timedelta(days=5))
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "reconciled"
+    moved = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    now = datetime.now(UTC)
+    assert moved.starts_at > now
+    assert moved.id == original_id
+
+
+def test_seed_fixture_beyond_maximum_window_is_normalized(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    appt = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    _age_appointment(db_session, appt, new_starts_at=datetime.now(UTC) + timedelta(days=90))
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "reconciled"
+    moved = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    now = datetime.now(UTC)
+    assert now + timedelta(hours=24) <= moved.starts_at <= now + timedelta(days=30)
+
+
+def test_seed_historical_completed_fixture_remains_unchanged(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    georgi = _named_patient(db_session, primary, "georgi.synthetic@patients.example.test")
+    appt_before = db_session.query(Appointment).filter(Appointment.patient_id == georgi.id).one()
+    starts_at_before = appt_before.starts_at
+    assert appt_before.status == AppointmentStatus.COMPLETED
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "already_seeded"
+    appt_after = db_session.query(Appointment).filter(Appointment.patient_id == georgi.id).one()
+    assert appt_after.starts_at == starts_at_before
+
+
+def test_seed_historical_cancelled_fixture_remains_unchanged(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    vesela = _named_patient(db_session, primary, "vesela.fixture@patients.example.test")
+    appt_before = db_session.query(Appointment).filter(Appointment.patient_id == vesela.id).one()
+    starts_at_before = appt_before.starts_at
+    assert appt_before.status == AppointmentStatus.CANCELLED
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "already_seeded"
+    appt_after = db_session.query(Appointment).filter(Appointment.patient_id == vesela.id).one()
+    assert appt_after.starts_at == starts_at_before
+
+
+def test_seed_historical_no_show_fixture_remains_unchanged(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    dara = _named_patient(db_session, primary, "dara.placeholder@patients.example.test")
+    appt_before = db_session.query(Appointment).filter(Appointment.patient_id == dara.id).one()
+    starts_at_before = appt_before.starts_at
+    assert appt_before.status == AppointmentStatus.NO_SHOW
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "already_seeded"
+    appt_after = db_session.query(Appointment).filter(Appointment.patient_id == dara.id).one()
+    assert appt_after.starts_at == starts_at_before
+
+
+def test_seed_manual_appointment_unaffected_by_temporal_reconciliation(db_session):
+    from app.services.appointment_service import AppointmentService
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_context = _owner_context(db_session, primary)
+    ana = _sms_preferring_patient(db_session, primary)
+    _room, service_type = _ensure_room_and_service(db_session, primary)
+    manual_starts_at = datetime.now(UTC) + timedelta(days=15)
+    manual_appointment = AppointmentService(db_session).create(
+        owner_context,
+        provider_user_id=owner_context.user_id,
+        room_id=None,
+        service_type_id=service_type.id,
+        starts_at=manual_starts_at,
+        ends_at=manual_starts_at + timedelta(minutes=30),
+        patient_display_name=None,
+        patient_phone=None,
+        patient_email=None,
+        notes="Manually created via the calendar UI - not a seed fixture.",
+        patient_id=ana.id,
+    )
+    manual_id = manual_appointment.id
+
+    seed(db_session, _test_settings())
+
+    still_present = db_session.query(Appointment).filter(Appointment.id == manual_id).one()
+    assert still_present.starts_at == manual_starts_at
+
+
+def test_seed_operator_completed_status_on_a_stale_fixture_is_preserved(db_session):
+    """COMPLETED is not a reschedulable status - if an operator manually
+    completes Ana's originally-SCHEDULED fixture and it later drifts
+    stale, seed must never override that by rescheduling it forward."""
+    from app.services.appointment_service import AppointmentService
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_context = _owner_context(db_session, primary)
+    ana = _sms_preferring_patient(db_session, primary)
+    appt = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    past_starts_at = datetime.now(UTC) - timedelta(hours=2)
+    _age_appointment(db_session, appt, new_starts_at=past_starts_at)
+    completed = AppointmentService(db_session).complete(owner_context, appt.id, appt.version)
+    completed_starts_at = completed.starts_at
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "already_seeded"
+    still = db_session.query(Appointment).filter(Appointment.id == appt.id).one()
+    assert still.status == AppointmentStatus.COMPLETED
+    assert still.starts_at == completed_starts_at
+
+
+def test_seed_operator_confirmed_status_on_stale_fixture_is_rescheduled_not_reset(db_session):
+    """An operator manually confirming Ana's originally-SCHEDULED fixture
+    is still a legitimate future-managed state - if it later goes stale,
+    seed must reschedule it forward while PRESERVING the operator's
+    CONFIRMED status, never resetting it back to SCHEDULED."""
+    from app.services.appointment_service import AppointmentService
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_context = _owner_context(db_session, primary)
+    ana = _sms_preferring_patient(db_session, primary)
+    appt = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    confirmed = AppointmentService(db_session).confirm(owner_context, appt.id, appt.version)
+    assert confirmed.status == AppointmentStatus.CONFIRMED
+    _age_appointment(db_session, confirmed, new_starts_at=datetime.now(UTC) - timedelta(days=1))
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "reconciled"
+    moved = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    assert moved.status == AppointmentStatus.CONFIRMED
+    now = datetime.now(UTC)
+    assert now + timedelta(hours=24) <= moved.starts_at <= now + timedelta(days=30)
+
+
+def test_seed_moved_fixture_keeps_stable_identity_and_preserves_duration_no_duplicate(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    appt = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    original_id = appt.id
+    original_duration = appt.ends_at - appt.starts_at
+    _age_appointment(db_session, appt, new_starts_at=datetime.now(UTC) - timedelta(days=2))
+
+    seed(db_session, _test_settings())
+
+    moved = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    assert moved.id == original_id
+    assert (moved.ends_at - moved.starts_at) == original_duration
+    count = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).count()
+    assert count == 1
+
+
+def test_seed_second_rerun_after_reschedule_is_already_seeded(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    appt = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    _age_appointment(db_session, appt, new_starts_at=datetime.now(UTC) - timedelta(days=2))
+
+    first = seed(db_session, _test_settings())
+    assert first["status"] == "reconciled"
+
+    second = seed(db_session, _test_settings())
+    assert second["status"] == "already_seeded"
+
+
+def test_seed_stale_reschedule_invalidates_old_reminder_and_materializes_new_one(db_session):
+    from app.models.notification_outbox import NotificationOutbox, OutboxStatus
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    appt = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    old_reminder_rows = (
+        db_session.query(NotificationOutbox)
+        .filter(
+            NotificationOutbox.tenant_id == primary.id,
+            NotificationOutbox.aggregate_type == "appointment",
+            NotificationOutbox.aggregate_id == appt.id,
+            NotificationOutbox.event_type == "appointment.reminder_due",
+        )
+        .all()
+    )
+    old_reminder_ids = {row.id for row in old_reminder_rows}
+    assert old_reminder_ids  # sanity: a reminder was materialized at initial creation
+
+    _age_appointment(db_session, appt, new_starts_at=datetime.now(UTC) - timedelta(days=2))
+    seed(db_session, _test_settings())
+
+    all_reminder_rows_after = (
+        db_session.query(NotificationOutbox)
+        .filter(
+            NotificationOutbox.tenant_id == primary.id,
+            NotificationOutbox.aggregate_type == "appointment",
+            NotificationOutbox.aggregate_id == appt.id,
+            NotificationOutbox.event_type == "appointment.reminder_due",
+        )
+        .all()
+    )
+    old_rows_after = [r for r in all_reminder_rows_after if r.id in old_reminder_ids]
+    assert old_rows_after
+    assert all(r.status == OutboxStatus.CANCELLED for r in old_rows_after)
+    new_rows = [r for r in all_reminder_rows_after if r.id not in old_reminder_ids]
+    assert new_rows
+    assert any(r.status == OutboxStatus.PENDING for r in new_rows)
+
+
+def test_seed_reschedule_materializes_reminder_for_every_supported_channel(db_session):
+    """After a stale reschedule, exactly one PENDING reminder per
+    supported channel (EMAIL + SMS) exists for the moved appointment -
+    both channels remain covered, never just the patient's own preferred
+    one (reminder materialization is tenant-rule-driven, not filtered by
+    patient preference at this stage)."""
+    from app.models.notification_outbox import NotificationOutbox, OutboxStatus
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    appt = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    _age_appointment(db_session, appt, new_starts_at=datetime.now(UTC) - timedelta(days=2))
+
+    seed(db_session, _test_settings())
+
+    pending_reminders = (
+        db_session.query(NotificationOutbox)
+        .filter(
+            NotificationOutbox.tenant_id == primary.id,
+            NotificationOutbox.aggregate_type == "appointment",
+            NotificationOutbox.aggregate_id == appt.id,
+            NotificationOutbox.event_type == "appointment.reminder_due",
+            NotificationOutbox.status == OutboxStatus.PENDING,
+        )
+        .all()
+    )
+    assert len(pending_reminders) == len(SUPPORTED_PATIENT_FACING_CHANNELS)
+
+
+def test_seed_reschedules_multiple_stale_fixtures_without_overlap_conflicts(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    boyan = _boyan(db_session, primary)
+    ana_appt = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    boyan_appt = db_session.query(Appointment).filter(Appointment.patient_id == boyan.id).one()
+    _age_appointment(db_session, ana_appt, new_starts_at=datetime.now(UTC) - timedelta(days=1))
+    _age_appointment(db_session, boyan_appt, new_starts_at=datetime.now(UTC) - timedelta(days=2))
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "reconciled"
+    assert result["primary"]["appointments_rescheduled"] == 2
+    ana_after = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    boyan_after = db_session.query(Appointment).filter(Appointment.patient_id == boyan.id).one()
+    now = datetime.now(UTC)
+    for appt in (ana_after, boyan_after):
+        assert now + timedelta(hours=24) <= appt.starts_at <= now + timedelta(days=30)
+    assert ana_after.starts_at.date() != boyan_after.starts_at.date()
+
+
+def test_seed_isolation_tenant_temporal_reconciliation_stays_isolated(db_session):
+    seed(db_session, _test_settings())
+    isolation = db_session.query(Tenant).filter(Tenant.slug == ISOLATION_TENANT_SLUG).one()
+    isolation_appt = (
+        db_session.query(Appointment).filter(Appointment.tenant_id == isolation.id).one()
+    )
+    _age_appointment(
+        db_session, isolation_appt, new_starts_at=datetime.now(UTC) - timedelta(days=1)
+    )
+
+    result = seed(db_session, _test_settings())
+
+    assert result["isolation"]["appointment_rescheduled"] is True
+    moved = db_session.query(Appointment).filter(Appointment.tenant_id == isolation.id).one()
+    now = datetime.now(UTC)
+    assert now + timedelta(hours=24) <= moved.starts_at <= now + timedelta(days=30)
+    primary = _primary_tenant(db_session)
+    primary_appt_ids = {
+        a.id
+        for a in db_session.query(Appointment).filter(Appointment.tenant_id == primary.id).all()
+    }
+    assert moved.id not in primary_appt_ids

@@ -1194,7 +1194,16 @@ internal environment — never a production deployment (none exists).
   by a stable (room, service type) identity (same repair cycle), not
   merely "does this patient have any appointment" - a manually created
   appointment for the same patient is never mistaken for the seed's own
-  fixture and is never touched by a rerun.
+  fixture and is never touched by a rerun. The two "future-managed"
+  fixtures (Ana's `scheduled`, Boyan's `confirmed`) are additionally
+  reconciled back into a valid future window (24h-30 days ahead) on every
+  run (Codex repair finding, MED-008 repair cycle 7) via the real
+  `AppointmentService.reschedule()` call - never a raw write - so stale
+  reminders are invalidated and fresh ones materialized exactly like a
+  real reschedule; the three historical fixtures (`cancelled`/
+  `completed`/`no_show`) are never moved, matching `AppointmentService`'s
+  own reschedulable-status rules, so an operator's manual transition to
+  any other status is never overridden.
 * **Environment configuration**: a new `environment=test` value,
   distinct from `development` — `Settings._validate_cookie_security` now
   accepts `session_cookie_secure=False` under `test` as well as

@@ -643,7 +643,17 @@ class AppointmentService:
         room_id: uuid.UUID | None = None,
         override_availability: bool = False,
         override_reason: str | None = None,
+        commit: bool = True,
     ) -> Appointment:
+        """`commit=False` (internal use only - see `app.seed`'s atomic
+        reconciliation transaction, used to move a stale seed-managed
+        fixture back into its future window) skips the commit and the
+        SUCCESS audit emissions, mirroring `create`'s own `commit=False`
+        contract. An overlap `IntegrityError` is re-raised WITHOUT a local
+        `self._db.rollback()` in this mode, for the same reason `create`
+        does - the caller owns the single rollback for the whole run.
+        Never used by any production API route, which always keeps the
+        default `commit=True`."""
         try:
             require_role(context, CALENDAR_WRITE_ROLES)
             if override_availability:
@@ -741,10 +751,14 @@ class AppointmentService:
                 },
             )
         except IntegrityError as exc:
-            self._db.rollback()
             constraint = _overlap_constraint_name(exc)
             if constraint not in (_PROVIDER_OVERLAP_CONSTRAINT, _ROOM_OVERLAP_CONSTRAINT):
                 raise
+            if not commit:
+                raise CalendarConflictError(
+                    "This time conflicts with another appointment.", code="appointment_conflict"
+                ) from exc
+            self._db.rollback()
             self._audit(context, "appointment.rescheduled", AuditOutcome.REJECTED, appointment_id)
             raise CalendarConflictError(
                 "This time conflicts with another appointment.", code="appointment_conflict"
@@ -773,6 +787,8 @@ class AppointmentService:
         ]
         queued_rows.extend(self._materialize_reminders(updated))
 
+        if not commit:
+            return updated
         self._db.commit()
         self._audit_queued(context, queued_rows)
         if override_availability:

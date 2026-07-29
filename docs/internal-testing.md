@@ -162,6 +162,28 @@ database (see "Resetting" below) rather than expecting a reseed to
 restore them - reconciliation only ever recreates what is missing, it
 never resets what is present back to its original state.
 
+**Future-managed fixtures stay in a valid future window** (Codex repair
+finding, MED-008 repair cycle 7): Ana's `scheduled` and Boyan's
+`confirmed` fixtures are the only two "future-managed" appointments -
+their whole purpose is a live, upcoming-appointment demo (and the
+reminder rows due against them), so on a persistent environment that
+runs for days or weeks between reseeds, they are reconciled back into a
+valid future window (at least 24 hours, at most 30 days ahead) on every
+run, not merely matched by identity and left to drift into the past.
+When a rerun moves one forward, it does so through the real
+`AppointmentService.reschedule()` call - never a raw database write -
+so its stale pending reminders are correctly invalidated and fresh ones
+materialized, exactly like a real reschedule. Vesela's `cancelled`,
+Georgi's `completed`, and Dara's `no_show` fixtures are "historical" by
+design and are NEVER moved forward, matching
+`AppointmentService`'s own reschedulable-status rules exactly. An
+operator's own change survives this reconciliation the same way it
+always has: if you manually transition a fixture to any status other
+than `scheduled`/`confirmed` (e.g. completing or cancelling it
+yourself), a later reseed never overrides that - only a genuinely stale
+`scheduled`/`confirmed` fixture is ever moved, and only in time, never
+in status.
+
 It never overwrites or deletes an existing row (including never
 resetting an existing account's password — see "Rotation" below), never
 duplicates an account/membership/patient/appointment, and never touches
