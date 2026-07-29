@@ -101,6 +101,13 @@ that already existed was touched (see `backend/app/seed.py`'s own
 reconciliation contract). Re-run the seed again to confirm it now
 reports `already_seeded`.
 
+**Seed command exits non-zero mid-run** (a genuine failure, not the
+"reconciled" case above) — the whole run rolled back atomically (Codex
+repair finding, MED-008 repair cycle 6): nothing from that attempt was
+left partially persisted, including any patient/appointment created just
+before the failure. Simply rerun the seed command again; there is no
+partial state to clean up manually first.
+
 **Smoke evidence shows `overall_result: FAIL`** (when run with
 `-ReportPath` — see `docs/internal-testing.md` → "Smoke test") — read
 the report's `phase` field first: `preflight` means the script never

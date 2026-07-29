@@ -159,24 +159,38 @@ class NotificationDispatchService:
             return not _reminder_is_stale(appointment, outbox.payload)
         return True
 
-    def process_claimed_row(self, outbox: NotificationOutbox) -> None:
+    def process_claimed_row(self, outbox: NotificationOutbox, *, commit: bool = True) -> None:
         """Processes exactly one already-`PROCESSING` outbox row (claimed
         by the caller via `NotificationOutboxRepository.claim_batch`).
         Commits its own outcome - the caller does not need to (and must
         not) wrap this in a further transaction, since each row's
         outcome is independent and should not roll back a sibling row's
-        already-persisted result."""
+        already-persisted result.
+
+        `commit=False` (internal use only - see `app.seed`'s atomic
+        reconciliation transaction) skips every commit/SUCCESS-audit
+        below, leaving the caller's own transaction boundary in full
+        control - this is the ONLY safe way to call this method from
+        within a session that ALSO has other not-yet-committed work
+        pending in the SAME transaction (any of this method's internal
+        commits would otherwise prematurely commit that other work too).
+        Never used by the real worker loop, which always keeps the
+        default `commit=True` (unchanged, per-row independent-commit
+        behavior described above)."""
         message = self._messages.get_by_outbox_id(outbox.tenant_id, outbox.id)
         if message is None:
             # Should be unreachable (message is created atomically with
             # the outbox row) - defensive terminal handling only.
             self._outbox.mark_failed(outbox.id, error_code="message_missing")
-            self._db.commit()
+            if commit:
+                self._db.commit()
             return
 
         if not self._is_still_eligible(outbox):
             self._messages.update_status(message.id, status=MessageStatus.SKIPPED)
             self._outbox.mark_processed(outbox.id)
+            if not commit:
+                return
             self._db.commit()
             self._audit_safe("notification.cancelled", outbox, message, AuditOutcome.SUCCESS)
             return
@@ -205,7 +219,11 @@ class NotificationDispatchService:
             )
         except IdentifierDecryptionError:
             self._record_terminal_failure(
-                outbox, message, attempt_number, error_code="destination_decryption_failed"
+                outbox,
+                message,
+                attempt_number,
+                error_code="destination_decryption_failed",
+                commit=commit,
             )
             return
 
@@ -247,19 +265,21 @@ class NotificationDispatchService:
                 message.id, status=MessageStatus.SENT, sent_at=completed_at
             )
             self._outbox.mark_processed(outbox.id)
+            if not commit:
+                return
             self._db.commit()
             self._audit_safe("notification.sent", outbox, message, AuditOutcome.SUCCESS)
             return
 
         if not result.retryable:
             self._record_terminal_failure(
-                outbox, message, attempt_number, error_code=result.error_code
+                outbox, message, attempt_number, error_code=result.error_code, commit=commit
             )
             return
 
         if is_retry_exhausted(attempt_number, outbox.max_attempts):
             self._record_terminal_failure(
-                outbox, message, attempt_number, error_code=result.error_code
+                outbox, message, attempt_number, error_code=result.error_code, commit=commit
             )
             return
 
@@ -270,6 +290,8 @@ class NotificationDispatchService:
             outbox.id, available_at=next_available_at, error_code=result.error_code
         )
         self._messages.update_status(message.id, status=MessageStatus.RETRY_SCHEDULED)
+        if not commit:
+            return
         self._db.commit()
         self._audit_safe("notification.retry_scheduled", outbox, message, AuditOutcome.SUCCESS)
 
@@ -297,11 +319,14 @@ class NotificationDispatchService:
         attempt_number: int,
         *,
         error_code: str | None,
+        commit: bool = True,
     ) -> None:
         self._messages.update_status(
             message.id, status=MessageStatus.FAILED, failed_at=datetime.now(UTC)
         )
         self._outbox.mark_failed(outbox.id, error_code=error_code)
+        if not commit:
+            return
         self._db.commit()
         self._audit_safe("notification.delivery_failed", outbox, message, AuditOutcome.SUCCESS)
 

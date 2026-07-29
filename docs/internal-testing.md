@@ -131,6 +131,19 @@ statuses:
 - `already_seeded` — every managed entity was already present; nothing
   was created.
 
+**Atomic end-to-end** (Codex repair finding, MED-008 repair cycle 6): a
+single run either creates/repairs the entire dataset, or - if anything
+fails partway through, at any point, including mid-patient or
+mid-appointment - leaves the database exactly as it was before that run
+started. There is no partially-seeded state a failed run can leave
+behind; simply rerun it. This is implemented without touching normal
+production API behavior: `PatientService.create` and
+`AppointmentService.create`/`confirm`/`cancel`/`complete`/`no_show`
+accept an internal-only `commit=False` argument (default `True`,
+unchanged for every real API route) that `app.seed` alone uses, so the
+seed's own single commit/rollback is the only transaction boundary for
+the whole run.
+
 It never overwrites or deletes an existing row (including never
 resetting an existing account's password — see "Rotation" below), never
 duplicates an account/membership/patient/appointment, and never touches

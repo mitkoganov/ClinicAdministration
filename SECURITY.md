@@ -683,6 +683,19 @@ begins.
   account's password is never reset by a reconciliation run - see
   `docs/internal-testing.md` → "Rotation"), and never touches a record an
   operator created manually through the UI.
+* **Threat: a failed seed run leaving a partially-seeded, inconsistent
+  environment (Codex repair finding, MED-008 repair cycle 6).**
+  `PatientService`/`AppointmentService` normally commit as each call
+  completes (correct for a real per-request API call), so a failure
+  partway through the seed's patient/appointment loop used to be able to
+  leave earlier patients/appointments permanently persisted even though
+  the run as a whole failed. Both services now accept an internal-only
+  `commit=False` (default `True`, unchanged for every production API
+  route - this never weakens or changes any existing endpoint's
+  behavior) that only `app.seed` uses, making `seed()`'s own single
+  commit/rollback the sole transaction boundary for the entire run - a
+  failure at any point rolls back everything from that run, never a
+  partial dataset.
 * **Threat: the internal test environment only ever proving EMAIL
   channel behavior, leaving SMS completely unseeded and unverified
   (Codex repair finding, MED-008 repair cycle).** `app.seed` now creates

@@ -1182,7 +1182,19 @@ internal environment — never a production deployment (none exists).
   healed by simply rerunning the seed, never a destructive reset. No
   real PII; every value uses the reserved `example.test` domain or an
   obviously-synthetic identifier; SMS destinations are equally synthetic
-  and non-routable. Never a public API endpoint.
+  and non-routable. Never a public API endpoint. Atomic end-to-end
+  (Codex repair finding, MED-008 repair cycle 6): a mid-run failure at
+  any point - tenant/account bootstrap, a patient, or an appointment -
+  rolls back the ENTIRE run, never a partial dataset; `PatientService.
+  create`/`AppointmentService.create`/`confirm`/`cancel`/`complete`/
+  `no_show` accept an internal-only `commit=False` (default `True`,
+  unchanged for every real API route) that only `app.seed` uses, so the
+  seed's own single commit/rollback is the whole run's only transaction
+  boundary. Each seeded patient's ONE fixture appointment is reconciled
+  by a stable (room, service type) identity (same repair cycle), not
+  merely "does this patient have any appointment" - a manually created
+  appointment for the same patient is never mistaken for the seed's own
+  fixture and is never touched by a rerun.
 * **Environment configuration**: a new `environment=test` value,
   distinct from `development` — `Settings._validate_cookie_security` now
   accepts `session_cookie_secure=False` under `test` as well as

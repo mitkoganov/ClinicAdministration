@@ -14,6 +14,7 @@ from app.models.appointment import Appointment, AppointmentStatus
 from app.models.membership import MembershipRole, MembershipStatus, TenantMembership
 from app.models.notification_common import NotificationChannel
 from app.models.notification_message import MessageStatus, NotificationMessage
+from app.models.patient import Patient
 from app.models.patient_communication_preference import PatientCommunicationPreference
 from app.models.reminder_rule import AppointmentReminderRule
 from app.models.tenant import Tenant, TenantStatus
@@ -1147,3 +1148,164 @@ def test_seed_isolation_tenant_never_receives_sms_channel_artifacts(db_session):
         .count()
     )
     assert sms_messages == 0
+
+
+# --- Atomic seed execution (Codex repair finding, MED-008 repair cycle 6)
+# -- `seed()` used to reconcile patients/appointments through
+# `PatientService`/`AppointmentService`, which commit incrementally as
+# soon as they run - a failure partway through could leave earlier
+# patients/appointments permanently persisted even though the run as a
+# whole failed. `PatientService.create`/`AppointmentService.create`/
+# `confirm`/`cancel`/`complete`/`no_show` now accept an internal-only
+# `commit=False` (default `True`, unchanged for every production API
+# route) that `app.seed` uses exclusively, so `seed()`'s own single
+# `db.commit()`/`db.rollback()` is the only transaction boundary for the
+# entire run.
+
+
+def test_seed_rolls_back_entire_run_on_failure_after_patients_and_appointments_created(
+    db_session, monkeypatch
+):
+    """Required test from the Codex finding: force a failure AFTER at
+    least one patient and one appointment would have been created, and
+    assert that NOTHING from this run persists - not the tenants, not the
+    accounts, not the patients, not the appointments."""
+    import app.seed as seed_module
+
+    original = seed_module._ensure_appointment
+    calls = {"n": 0}
+
+    def _boom(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("simulated failure after the first patient/appointment succeeded")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(seed_module, "_ensure_appointment", _boom)
+
+    with pytest.raises(RuntimeError, match="simulated failure"):
+        seed(db_session, _test_settings())
+
+    assert db_session.query(Tenant).count() == 0
+    assert db_session.query(UserAccount).count() == 0
+    assert db_session.query(TenantMembership).count() == 0
+    assert db_session.query(Patient).count() == 0
+    assert db_session.query(Appointment).count() == 0
+    assert db_session.query(NotificationMessage).count() == 0
+
+
+def test_seed_rerun_after_failed_run_succeeds_cleanly(db_session, monkeypatch):
+    """After a forced mid-run failure (nothing persisted), a plain rerun
+    with no injected failure must succeed and produce the full dataset -
+    proving the failed attempt left no stray partial state behind to
+    confuse the next run's natural-key reconciliation."""
+    import app.seed as seed_module
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("simulated failure")
+
+    with pytest.MonkeyPatch.context() as scoped_patch:
+        scoped_patch.setattr(seed_module, "_ensure_appointment", _boom)
+        with pytest.raises(RuntimeError, match="simulated failure"):
+            seed(db_session, _test_settings())
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "seeded"
+    assert db_session.query(Tenant).count() == 2
+    assert db_session.query(Patient).count() == 6
+    assert db_session.query(Appointment).count() == 6
+
+
+def test_seed_calls_session_commit_exactly_once_on_success(db_session, monkeypatch):
+    """No hidden intermediate commit: a successful run issues exactly one
+    `Session.commit()` call for the whole run, never one per patient/
+    appointment."""
+    from sqlalchemy.orm import Session as SqlAlchemySession
+
+    original_commit = SqlAlchemySession.commit
+    commit_calls = {"n": 0}
+
+    def _counting_commit(self, *args, **kwargs):
+        commit_calls["n"] += 1
+        return original_commit(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemySession, "commit", _counting_commit)
+
+    seed(db_session, _test_settings())
+
+    assert commit_calls["n"] == 1
+
+
+def test_seed_calls_session_commit_zero_times_on_failure(db_session, monkeypatch):
+    """No partial/successful commit ever happens on a failed run - the
+    outer `except: db.rollback()` is reached before any commit call."""
+    from sqlalchemy.orm import Session as SqlAlchemySession
+
+    import app.seed as seed_module
+
+    original_commit = SqlAlchemySession.commit
+    commit_calls = {"n": 0}
+
+    def _counting_commit(self, *args, **kwargs):
+        commit_calls["n"] += 1
+        return original_commit(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemySession, "commit", _counting_commit)
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("simulated failure")
+
+    monkeypatch.setattr(seed_module, "_ensure_reminder_rule", _boom)
+
+    with pytest.raises(RuntimeError, match="simulated failure"):
+        seed(db_session, _test_settings())
+
+    assert commit_calls["n"] == 0
+
+
+def test_seed_normal_patient_service_commit_behavior_unchanged(db_session, monkeypatch):
+    """The default `commit=True` behavior of `PatientService.create`
+    (used by every production API route) is unchanged - a direct call
+    with no `commit` argument still issues its own `Session.commit()`
+    immediately, exactly like before this repair (only `app.seed` ever
+    passes `commit=False`)."""
+    from sqlalchemy.orm import Session as SqlAlchemySession
+
+    from app.services.patient_service import PatientService
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_context = _owner_context(db_session, primary)
+
+    original_commit = SqlAlchemySession.commit
+    commit_calls = {"n": 0}
+
+    def _counting_commit(self, *args, **kwargs):
+        commit_calls["n"] += 1
+        return original_commit(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemySession, "commit", _counting_commit)
+
+    PatientService(db_session).create(
+        owner_context,
+        first_name="Direct",
+        last_name="ApiCaller",
+        middle_name=None,
+        preferred_name=None,
+        date_of_birth=None,
+        administrative_sex=None,
+        primary_phone="+35980000099",
+        email="direct.apicaller@example.test",
+        secondary_phone=None,
+        address_line1=None,
+        address_line2=None,
+        city=None,
+        postal_code=None,
+        country_code=None,
+        notes="Created via the normal PatientService.create() default path.",
+        duplicate_override=False,
+        override_reason=None,
+    )
+
+    assert commit_calls["n"] == 1

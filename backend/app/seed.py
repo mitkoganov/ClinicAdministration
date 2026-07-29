@@ -25,17 +25,22 @@ Never destructive, never touches an operator-created record: every
 `_ensure_*` helper only ever looks for its OWN fixed natural key and
 creates it if (and only if) missing - it never deletes, overwrites, or
 resets an existing row's fields (including an existing account's
-password - see `_ensure_account`). The tenant/account/membership/room/
-schedule/reminder-rule bootstrap is flush-only (never a database commit
-of its own) and rolls back as one unit if anything fails before the
-first patient is reconciled. Patient/appointment reconciliation goes
-through `PatientService`/`AppointmentService`, which already commit
-incrementally as soon as they run (a pre-existing service-layer
-behavior this repair does not change) - a failure partway through THAT
-portion can leave earlier patients/appointments committed even though
-later ones never ran; `_ensure_patient`/`_ensure_appointment`'s natural-
-key checks make a subsequent rerun repair exactly what is still missing,
-rather than requiring every entity to be transactionally atomic.
+password - see `_ensure_account`).
+
+Atomic end-to-end (Codex repair finding, MED-008 repair cycle 6): the
+ENTIRE reconciliation - both tenants, every account/membership/
+scheduling record, AND patient/appointment reconciliation - is flush-only
+until `seed()`'s own single final `db.commit()`. `PatientService.create`
+and `AppointmentService.create`/`confirm`/`cancel`/`complete`/`no_show`
+each accept an internal-only `commit=False` argument (default `True`,
+unchanged for every production API route) that skips their normal
+per-call commit and SUCCESS-audit emission, leaving this module's own
+`seed()` as the single transaction boundary for the whole run. A failure
+at ANY point - mid-tenant-bootstrap, mid-patient, or mid-appointment -
+rolls back the ENTIRE run via one `db.rollback()`; nothing partial is
+ever left committed. A subsequent rerun after such a failure starts
+clean and reconciles from scratch, same as any other partially-missing
+environment (see `_ensure_*`'s natural-key checks below).
 
 No real PII: every value uses the reserved `example.test`/synthetic-
 identifier convention documented in tasks/current/task.md "Synthetic seed
@@ -357,7 +362,7 @@ def _ensure_reminder_rule(
     db: Session,
     tenant_id: uuid.UUID,
     *,
-    channel: str,
+    channel: NotificationChannel,
     offset_minutes: int,
     event_type: str,
     created_by_user_id: uuid.UUID,
@@ -367,7 +372,18 @@ def _ensure_reminder_rule(
     single hard-coded email rule could never prove per-channel reminder
     coverage). The DB's own unique index is on
     (tenant_id, channel, offset_minutes) among enabled rules, so distinct
-    channels never collide."""
+    channels never collide.
+
+    Takes the `NotificationChannel` enum member itself, never its raw
+    `.value` string (Codex repair finding, MED-008 repair cycle 6): the
+    model's `channel` column is enum-typed, but SQLAlchemy only coerces a
+    freshly-constructed row's in-memory attribute back to the enum type
+    on a round trip through the database (e.g. after an expiring
+    `commit()`) - assigning the bare string here left the in-memory
+    object holding a plain `str` for as long as the atomic seed
+    transaction stays open (no more expiring commits mid-run), which
+    broke any later code in the SAME run expecting `rule.channel` to be
+    a real `NotificationChannel` (e.g. `rule.channel.value`)."""
     existing = (
         db.query(AppointmentReminderRule)
         .filter(
@@ -508,6 +524,7 @@ def _ensure_patient(
         notes=notes,
         duplicate_override=False,
         override_reason=None,
+        commit=False,
     )
     comm_pref_service.get_or_create(context, patient.id)
     return patient, True
@@ -556,13 +573,18 @@ def _ensure_appointment(
         patient_email=None,
         notes=notes,
         patient_id=patient_id,
+        commit=False,
     )
 
     if transition == "confirmed":
-        appointment = appointment_service.confirm(context, appointment.id, 1)
+        appointment = appointment_service.confirm(context, appointment.id, 1, commit=False)
     elif transition == "cancelled":
         appointment = appointment_service.cancel(
-            context, appointment.id, 1, reason="Synthetic internal-test cancellation."
+            context,
+            appointment.id,
+            1,
+            reason="Synthetic internal-test cancellation.",
+            commit=False,
         )
     elif transition == "completed":
         db.execute(
@@ -572,7 +594,7 @@ def _ensure_appointment(
                 starts_at=now - timedelta(hours=2), ends_at=now - timedelta(hours=1, minutes=30)
             )
         )
-        appointment = appointment_service.complete(context, appointment.id, 1)
+        appointment = appointment_service.complete(context, appointment.id, 1, commit=False)
     elif transition == "no_show":
         db.execute(
             update(Appointment)
@@ -581,7 +603,7 @@ def _ensure_appointment(
                 starts_at=now - timedelta(hours=3), ends_at=now - timedelta(hours=2, minutes=30)
             )
         )
-        appointment = appointment_service.no_show(context, appointment.id, 1)
+        appointment = appointment_service.no_show(context, appointment.id, 1, commit=False)
     # transition == "scheduled": no further transition - stays SCHEDULED.
 
     return appointment, True
@@ -709,7 +731,7 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
         _rule, rule_created = _ensure_reminder_rule(
             db,
             tenant.id,
-            channel=channel.value,
+            channel=channel,
             offset_minutes=60,
             event_type="appointment.reminder_due",
             created_by_user_id=owner.id,
@@ -793,7 +815,7 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
     for outbox_row in claimed:
         if outbox_row.tenant_id != tenant.id:
             continue
-        dispatch.process_claimed_row(outbox_row)
+        dispatch.process_claimed_row(outbox_row, commit=False)
         captured_count += 1
 
     # Real, queried per-channel capture evidence (not merely "at least

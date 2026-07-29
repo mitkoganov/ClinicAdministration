@@ -444,7 +444,21 @@ class AppointmentService:
         patient_id: uuid.UUID | None = None,
         override_availability: bool = False,
         override_reason: str | None = None,
+        commit: bool = True,
     ) -> Appointment:
+        """`commit=False` (internal use only - see `app.seed`'s atomic
+        reconciliation transaction) flushes the new row, the notification
+        outbox enqueue, and reminder materialization without committing and
+        without emitting a SUCCESS audit event, leaving the caller's own
+        transaction boundary in full control. An overlap `IntegrityError`
+        is re-raised WITHOUT a local `self._db.rollback()` in this mode -
+        the caller owns the single rollback for the whole run (a partial,
+        mid-session rollback here would also discard any other
+        not-yet-committed work already flushed earlier in the same
+        session). Never used by any production API route, which always
+        keeps the default `commit=True` (unchanged, per-request
+        commit-then-audit behavior, including its own local rollback on a
+        genuine overlap conflict)."""
         try:
             require_role(context, CALENDAR_WRITE_ROLES)
 
@@ -572,10 +586,14 @@ class AppointmentService:
                 status=initial_status,
             )
         except IntegrityError as exc:
-            self._db.rollback()
             constraint = _overlap_constraint_name(exc)
             if constraint not in (_PROVIDER_OVERLAP_CONSTRAINT, _ROOM_OVERLAP_CONSTRAINT):
                 raise
+            if not commit:
+                raise CalendarConflictError(
+                    "This time conflicts with another appointment.", code="appointment_conflict"
+                ) from exc
+            self._db.rollback()
             self._audit(context, "appointment.created", AuditOutcome.REJECTED)
             raise CalendarConflictError(
                 "This time conflicts with another appointment.", code="appointment_conflict"
@@ -594,6 +612,8 @@ class AppointmentService:
             queued_rows.append(self._notify_appointment_event(appointment, "appointment.confirmed"))
         queued_rows.extend(self._materialize_reminders(appointment))
 
+        if not commit:
+            return appointment
         self._db.commit()
         self._audit_queued(context, queued_rows)
         if override_availability:
@@ -769,6 +789,7 @@ class AppointmentService:
         expected_version: int,
         *,
         reason: str,
+        commit: bool = True,
     ) -> Appointment:
         # Idempotent: cancelling an already-cancelled appointment returns
         # its current state rather than a 409 invalid_status_transition -
@@ -789,10 +810,16 @@ class AppointmentService:
             extra_values={"cancellation_reason": reason, "cancelled_at": datetime.now(UTC)},
             allow_self_scoped=False,
             require_not_before_start=False,
+            commit=commit,
         )
 
     def confirm(
-        self, context: TenantContext, appointment_id: uuid.UUID, expected_version: int
+        self,
+        context: TenantContext,
+        appointment_id: uuid.UUID,
+        expected_version: int,
+        *,
+        commit: bool = True,
     ) -> Appointment:
         return self._transition(
             context,
@@ -803,10 +830,16 @@ class AppointmentService:
             extra_values={},
             allow_self_scoped=False,
             require_not_before_start=False,
+            commit=commit,
         )
 
     def complete(
-        self, context: TenantContext, appointment_id: uuid.UUID, expected_version: int
+        self,
+        context: TenantContext,
+        appointment_id: uuid.UUID,
+        expected_version: int,
+        *,
+        commit: bool = True,
     ) -> Appointment:
         return self._transition(
             context,
@@ -817,10 +850,16 @@ class AppointmentService:
             extra_values={},
             allow_self_scoped=True,
             require_not_before_start=True,
+            commit=commit,
         )
 
     def no_show(
-        self, context: TenantContext, appointment_id: uuid.UUID, expected_version: int
+        self,
+        context: TenantContext,
+        appointment_id: uuid.UUID,
+        expected_version: int,
+        *,
+        commit: bool = True,
     ) -> Appointment:
         return self._transition(
             context,
@@ -831,6 +870,7 @@ class AppointmentService:
             extra_values={},
             allow_self_scoped=True,
             require_not_before_start=True,
+            commit=commit,
         )
 
     def _transition(
@@ -844,7 +884,11 @@ class AppointmentService:
         extra_values: dict[str, object],
         allow_self_scoped: bool,
         require_not_before_start: bool,
+        commit: bool = True,
     ) -> Appointment:
+        """`commit=False` (internal use only - see `app.seed`) skips the
+        commit and the SUCCESS audit emissions, mirroring `create`'s own
+        `commit=False` contract - never used by any production API route."""
         existing = self._repo.get_by_id(context.tenant_id, appointment_id)
         if existing is None:
             self._audit(context, event_type, AuditOutcome.REJECTED, appointment_id)
@@ -910,6 +954,8 @@ class AppointmentService:
                 cancellation_reason_category="по решение на клиниката",
             )
 
+        if not commit:
+            return updated
         self._db.commit()
         self._audit_queued(context, [queued_row])
         self._audit(context, event_type, AuditOutcome.SUCCESS, updated.id)
