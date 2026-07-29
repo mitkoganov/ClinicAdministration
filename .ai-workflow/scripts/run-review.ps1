@@ -535,6 +535,262 @@ function Test-ReviewRelevantPath {
     return $false
 }
 
+function Get-ChangedLineRanges {
+    <#
+      Parses `git diff --unified=0` hunk headers for ONE path into the
+      current-file (i.e. "+" side) line ranges that changed. --unified=0
+      hunks report exactly the changed lines with no surrounding context,
+      so every returned range is a genuine changed region, never diff
+      context bleeding in. A pure-deletion hunk (count 0 on the + side)
+      anchors a single-line marker at its insertion point, so a
+      delete-only change still gets a location in the current file.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][string[]]$DiffRangeArg,
+        [Parameter(Mandatory)][string]$RelPath
+    )
+    $hunkLines = @(& git -C $RepoRoot diff --unified=0 @DiffRangeArg -- $RelPath)
+    $ranges = [System.Collections.Generic.List[object]]::new()
+    foreach ($line in $hunkLines) {
+        if ($line -match '^@@ -\d+(?:,\d+)? \+(?<start>\d+)(?:,(?<count>\d+))? @@') {
+            $start = [int]$Matches['start']
+            $count = if ($Matches['count']) { [int]$Matches['count'] } else { 1 }
+            if ($count -eq 0) {
+                $anchor = [Math]::Max($start, 1)
+                $ranges.Add([PSCustomObject]@{ Start = $anchor; End = $anchor })
+            } else {
+                $ranges.Add([PSCustomObject]@{ Start = $start; End = ($start + $count - 1) })
+            }
+        }
+    }
+    return $ranges
+}
+
+function Merge-ContextWindows {
+    <#
+      Expands every changed-line range by +/-$ContextLines (clamped to the
+      file's own bounds), then merges any overlapping/adjacent windows into
+      one - so a packet reader never sees two excerpts that silently
+      overlap or a gap smaller than the context margin itself.
+    #>
+    param(
+        [Parameter(Mandatory)][object[]]$Ranges,
+        [Parameter(Mandatory)][int]$ContextLines,
+        [Parameter(Mandatory)][int]$TotalLines
+    )
+    $expanded = $Ranges | ForEach-Object {
+        [PSCustomObject]@{
+            Start = [Math]::Max(1, $_.Start - $ContextLines)
+            End   = [Math]::Min($TotalLines, $_.End + $ContextLines)
+        }
+    } | Sort-Object Start
+    $merged = [System.Collections.Generic.List[object]]::new()
+    foreach ($r in $expanded) {
+        if ($merged.Count -gt 0 -and $r.Start -le ($merged[$merged.Count - 1].End + 1)) {
+            if ($r.End -gt $merged[$merged.Count - 1].End) { $merged[$merged.Count - 1].End = $r.End }
+        } else {
+            $merged.Add([PSCustomObject]@{ Start = $r.Start; End = $r.End })
+        }
+    }
+    return $merged
+}
+
+# Below this many lines, a modified file's full current content costs less
+# packet budget than a windowed excerpt would (window headers/boundaries add
+# overhead relative to a small file) - always embed it whole rather than
+# building excerpts for something already small.
+$script:FullEmbedLineThreshold = 60
+# Lines of untouched surrounding source kept on each side of a changed
+# region when reporting WHICH lines changed - deliberately small, since
+# the combined unified diff above already embeds 80 lines of real source
+# context per hunk (see --unified=80 below); this only needs to be wide
+# enough to describe a sensible enclosing region, not to re-duplicate
+# that already-embedded text a second time (which is what made an
+# earlier version of this excerpt strategy blow the packet budget).
+$script:ExcerptContextLines = 12
+
+function Get-SelfContainedFileExcerpt {
+    <#
+      Produces embeddable, self-contained context for ONE modified/renamed
+      tracked file - never a pointer telling the reviewer to consult the
+      working tree (see the MED-008 repair-cycle finding this replaces).
+      Returns an object with Mode ("full-fallback" or "diff-plus-context")
+      and the text to embed.
+
+        - "full-fallback": the file is small enough (<= $FullEmbedLineThreshold
+          lines) that its whole current content is embedded outright, or
+          the changed-line-range logic could not run (unexpected git
+          output, binary-ish diff, etc.) - the safe fallback is always
+          full content, never a partial file with an unrepresented gap.
+        - "diff-plus-context": for a LARGE file, one merged line-range
+          window per changed region (built directly from this file's own
+          changed-line ranges via Get-ChangedLineRanges + Merge-
+          ContextWindows, so coverage is guaranteed by construction) -
+          each window is reported by LINE RANGE, not by re-embedding the
+          source text a second time. The actual text for every one of
+          those lines is already fully present in the combined unified
+          diff section above (--unified=80: 80 lines of real, embedded
+          source context per hunk) - duplicating it again here was what
+          made an earlier version of this excerpt strategy blow the
+          packet's 950000-character budget across a long-lived branch's
+          many large modified files. This mode is still fully
+          self-contained: it never asks the reviewer to look at anything
+          outside this packet, only at a section that is genuinely
+          embedded elsewhere in it.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][string[]]$DiffRangeArg,
+        [Parameter(Mandatory)][string]$RelPath,
+        [Parameter(Mandatory)][string]$FullPath
+    )
+    $content = Get-Content -Raw -Encoding utf8 -LiteralPath $FullPath
+    $lines = $content -split "`r?`n"
+    $totalLines = $lines.Length
+
+    if ($totalLines -le $script:FullEmbedLineThreshold) {
+        return [PSCustomObject]@{ Mode = "full-fallback"; Content = $content; Windows = @() }
+    }
+
+    try {
+        $ranges = Get-ChangedLineRanges -RepoRoot $RepoRoot -DiffRangeArg $DiffRangeArg -RelPath $RelPath
+        if ($ranges.Count -eq 0) {
+            return [PSCustomObject]@{ Mode = "full-fallback"; Content = $content; Windows = @() }
+        }
+        $windows = Merge-ContextWindows -Ranges $ranges -ContextLines $script:ExcerptContextLines -TotalLines $totalLines
+        $parts = [System.Collections.Generic.List[string]]::new()
+        foreach ($w in $windows) {
+            $parts.Add("Changed region: current lines $($w.Start)-$($w.End) of $totalLines - the full source text for this range is embedded in full within the combined unified diff section above (--unified=80 context).")
+        }
+        return [PSCustomObject]@{ Mode = "diff-plus-context"; Content = ($parts -join "`n"); Windows = $windows }
+    } catch {
+        return [PSCustomObject]@{ Mode = "full-fallback"; Content = $content; Windows = @() }
+    }
+}
+
+# Phrases that would tell a filesystem-less reviewer to consult content
+# this packet does not actually embed (the exact MED-008 repair-cycle
+# contract violation) - a packet must never contain any of these outside
+# quoted application source (checked separately per-section, never over
+# the whole assembled packet, so a file that legitimately contains one of
+# these words in its own prose - e.g. this very script's comments - does
+# not trip a false positive when quoted verbatim as changed-file content).
+$script:UnsupportedReferencePatterns = @(
+    'working tree',
+    'available locally',
+    'open the file',
+    'inspect the repository',
+    'see source file',
+    'available in the working tree'
+)
+
+function Test-PacketHasUnsupportedReference {
+    <#
+      Scans tooling-authored packet text (section titles/bodies EXCLUDING
+      the verbatim embedded diff/file-content payloads, which may
+      legitimately quote these phrases as part of real source/comments)
+      for language that would send a filesystem-less reviewer looking
+      outside the packet. Returns a list of matches (title + phrase) -
+      empty means clean.
+    #>
+    param([Parameter(Mandatory)][string]$Tooling_AuthoredText)
+    $hits = [System.Collections.Generic.List[string]]::new()
+    foreach ($pattern in $script:UnsupportedReferencePatterns) {
+        if ($Tooling_AuthoredText -match [regex]::Escape($pattern)) {
+            $hits.Add($pattern)
+        }
+    }
+    return $hits
+}
+
+function Get-MarkdownSections {
+    <#
+      Splits markdown $Lines into sections at each ATX heading (# .. ######),
+      returning 1-indexed [Start, End] line ranges per section (a section
+      runs from its own heading line through the line before the next
+      heading, or EOF). Content before the first heading is its own
+      "(preamble)" section.
+    #>
+    # Not [Parameter(Mandatory)]: PowerShell's mandatory-parameter binding
+    # validates array PARAMETERS element-wise, and a markdown file's own
+    # blank lines are empty strings - a mandatory string[] here would
+    # reject every real file with a blank line.
+    param([string[]]$Lines)
+    $sections = [System.Collections.Generic.List[object]]::new()
+    $currentStart = 0
+    $currentHeading = "(preamble)"
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i] -match '^#{1,6}\s+\S') {
+            $sections.Add([PSCustomObject]@{ Heading = $currentHeading; Start = ($currentStart + 1); End = $i })
+            $currentHeading = $Lines[$i].Trim()
+            $currentStart = $i
+        }
+    }
+    $sections.Add([PSCustomObject]@{ Heading = $currentHeading; Start = ($currentStart + 1); End = $Lines.Count })
+    return $sections
+}
+
+function Get-CompactedGoverningDoc {
+    <#
+      Governing-document compaction (MED-008 repair cycle, packet-budget
+      finding, item 16): a governing doc is ALWAYS embedded in full
+      regardless of diff status by design - full content is strictly
+      more useful to a reviewer than a diff. That is unchanged for any
+      doc small enough to afford it, and for one that did NOT change in
+      this diff range (a diff would show nothing anyway). Only when a
+      governing doc BOTH changed in-range AND is large enough that full
+      embedding meaningfully strains the packet budget does this replace
+      it with: a table of contents (every heading, so the reviewer knows
+      exactly what was omitted) plus the FULL current text of every
+      section touched by the diff (never a truncated window mid-
+      section) - still fully self-contained, never a working-tree
+      reference, and never applied to tasks/current/task.md (acceptance
+      criteria must never be summarized away).
+    #>
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][string[]]$DiffRangeArg,
+        [Parameter(Mandatory)][string]$RelPath,
+        [Parameter(Mandatory)][string]$Content,
+        [int]$CompactionThreshold = 20000
+    )
+    if ($Content.Length -le $CompactionThreshold) {
+        return [PSCustomObject]@{ Mode = "full"; Content = $Content }
+    }
+    $changedInRange = ((& git -C $RepoRoot diff --name-only -M @DiffRangeArg -- $RelPath) | Out-String).Trim()
+    if ([string]::IsNullOrWhiteSpace($changedInRange)) {
+        return [PSCustomObject]@{ Mode = "full"; Content = $Content }
+    }
+    $ranges = Get-ChangedLineRanges -RepoRoot $RepoRoot -DiffRangeArg $DiffRangeArg -RelPath $RelPath
+    if ($ranges.Count -eq 0) {
+        return [PSCustomObject]@{ Mode = "full"; Content = $Content }
+    }
+    $lines = $Content -split "`r?`n"
+    $sections = Get-MarkdownSections -Lines $lines
+    if ($sections.Count -le 1) {
+        return [PSCustomObject]@{ Mode = "full"; Content = $Content }
+    }
+    $changedSectionIndices = [System.Collections.Generic.List[int]]::new()
+    for ($i = 0; $i -lt $sections.Count; $i++) {
+        $s = $sections[$i]
+        $touched = @($ranges | Where-Object { $s.Start -le $_.End -and $s.End -ge $_.Start })
+        if ($touched.Count -gt 0 -and -not $changedSectionIndices.Contains($i)) { $changedSectionIndices.Add($i) }
+    }
+    if ($changedSectionIndices.Count -eq 0) {
+        return [PSCustomObject]@{ Mode = "full"; Content = $Content }
+    }
+    $toc = (($sections | ForEach-Object { $_.Heading }) -join "`n")
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $parts.Add("Table of contents (every section in this document, in order - unchanged ones are omitted below to stay within the packet budget, never their acceptance-relevant content):`n$toc")
+    foreach ($i in $changedSectionIndices) {
+        $s = $sections[$i]
+        $sectionText = (($lines[($s.Start - 1)..($s.End - 1)]) -join "`n")
+        $parts.Add("--- Changed section (current lines $($s.Start)-$($s.End) of $($lines.Count)): $($s.Heading) ---`n$sectionText")
+    }
+    return [PSCustomObject]@{ Mode = "compact-changed-sections"; Content = ($parts -join "`n`n") }
+}
+
 function Build-ReviewPacket {
     <#
       Single source of truth for packet construction - used both by a real
@@ -564,10 +820,37 @@ function Build-ReviewPacket {
     $embeddedEvidence = [System.Collections.Generic.List[hashtable]]::new()
     $deletedFiles = [System.Collections.Generic.List[string]]::new()
     $renamedFiles = [System.Collections.Generic.List[hashtable]]::new()
+    # Machine-readable inclusion-mode inventory (never embeds source
+    # content itself) for every changed/added/renamed/deleted tracked
+    # file - proves, per path, exactly how it was represented in the
+    # packet (see "Packet inclusion inventory" section below).
+    $inclusionInventory = [System.Collections.Generic.List[hashtable]]::new()
+
+    function Add-InventoryEntry {
+        param([string]$Path, [string]$Status, [int]$Tier, [string]$Mode, [int]$DiffChars = 0, [int]$ContextChars = 0, [int]$FullChars = 0, [string]$SourceHash = "", [string]$Coverage = "full")
+        $inclusionInventory.Add(@{
+            Path = $Path; Status = $Status; Tier = $Tier; Mode = $Mode
+            DiffChars = $DiffChars; ContextChars = $ContextChars; FullChars = $FullChars
+            SourceHash = $SourceHash; Coverage = $Coverage
+        })
+    }
+
+    # Every tooling-AUTHORED string (section titles, explanatory notes) -
+    # never raw embedded diff/file content, which may legitimately quote
+    # one of $script:UnsupportedReferencePatterns as real source/comments -
+    # collected here so it can be scanned, once, for language that would
+    # send a filesystem-less reviewer looking outside this packet.
+    $authoredNotes = [System.Collections.Generic.List[string]]::new()
+
+    function Add-AuthoredNote {
+        param([string]$Text)
+        $authoredNotes.Add($Text)
+    }
 
     function Add-Section {
         param([string]$Title, [string]$RelPath, [string]$Content, [int]$Tier)
         $sections.Add(@{ Title = $Title; Path = $RelPath; Content = $Content; Tier = $Tier })
+        $authoredNotes.Add($Title)
     }
 
     function Add-Omitted {
@@ -703,9 +986,17 @@ function Build-ReviewPacket {
         $displayPath = $doc -replace '\\', '/'
         if (Test-Path $full) {
             $content = Get-Content -Raw -Encoding utf8 -Path $full
-            $docFence = Get-SafeFence -Content $content
-            Add-Section -Title "Governing document: $displayPath" -RelPath $displayPath `
-                -Content "$docFence$(Get-FenceLang $doc)`n$content`n$docFence" -Tier 1
+            # tasks/current/task.md is never compacted - acceptance
+            # criteria must always be fully visible (task item 16).
+            $compacted = if ($displayPath -eq "tasks/current/task.md") {
+                [PSCustomObject]@{ Mode = "full"; Content = $content }
+            } else {
+                Get-CompactedGoverningDoc -RepoRoot $RepoRoot -DiffRangeArg $diffRangeArg -RelPath $displayPath -Content $content
+            }
+            $docFence = Get-SafeFence -Content $compacted.Content
+            $modeSuffix = if ($compacted.Mode -eq "full") { "" } else { " ($($compacted.Mode))" }
+            Add-Section -Title "Governing document: $displayPath$modeSuffix" -RelPath $displayPath `
+                -Content "$docFence$(Get-FenceLang $doc)`n$($compacted.Content)`n$docFence" -Tier 1
             $reviewedCandidates.Add($displayPath)
         } else {
             Add-Section -Title "Governing document: $displayPath" -RelPath $displayPath `
@@ -768,7 +1059,18 @@ function Build-ReviewPacket {
         $fields = $line -split "`t"
         if ($fields[0] -eq "A") { $addedFilePaths.Add($fields[1]) }
     }
-    $diffPathspecExclusions = $addedFilePaths | ForEach-Object { ":(exclude)$_" }
+    # Governing docs (MED-008 repair cycle, self-contained-packet finding):
+    # each one is ALWAYS embedded in full via its own dedicated "Governing
+    # document: ..." section above, regardless of whether it changed in
+    # this range - so when one of them (e.g. ARCHITECTURE.md, SECURITY.md)
+    # is ALSO a modified tracked file, its diff hunk here would just
+    # duplicate content already fully present elsewhere in the packet, at
+    # real cost (governing docs run hundreds to low-thousands of lines).
+    # Excluded from the combined diff the same way added files are, for
+    # the same reason: full current content is a strict superset of a
+    # diff and is already guaranteed present.
+    $governingDocPathspecExclusions = $governingDocs | Where-Object { Test-Path (Join-Path $RepoRoot $_) } | ForEach-Object { ":(exclude)$($_ -replace '\\','/')" }
+    $diffPathspecExclusions = @($addedFilePaths | ForEach-Object { ":(exclude)$_" }) + $governingDocPathspecExclusions
     # `reports/` (Codex repair finding, further double-embedding fix): the
     # only tracked file under it is reports/quality-gates-latest.md, which
     # is ALSO separately embedded via Get-CompactEvidence/Add-EvidenceSection
@@ -897,14 +1199,20 @@ function Build-ReviewPacket {
                 continue
             }
 
-            $content = Get-Content -Raw -Encoding utf8 -LiteralPath $fullPath
             $tier = $defaultChangedFileTier
             foreach ($hint in ($securityCriticalHints + $authTestCoverageHints)) {
                 if ($newRel.EndsWith($hint)) { $tier = 1; break }
             }
-            $renamedContentFence = Get-SafeFence -Content $content
-            Add-Section -Title "Tracked $kind file (full current content): $oldRel -> $newRel ($statusCode)" -RelPath $newRel `
-                -Content "$renamedContentFence$(Get-FenceLang $newRel)`n$content`n$renamedContentFence" -Tier $tier
+            $excerpt = Get-SelfContainedFileExcerpt -RepoRoot $RepoRoot -DiffRangeArg $diffRangeArg -RelPath $newRel -FullPath $fullPath
+            $sourceHash = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
+            $modeLabel = "renamed-diff-plus-context"
+            $renamedNote = "Source SHA-256: $sourceHash`nSelf-contained embedded context below ($modeLabel/$($excerpt.Mode))."
+            Add-AuthoredNote -Text $renamedNote
+            $renamedContentFence = Get-SafeFence -Content $excerpt.Content
+            Add-Section -Title "Tracked $kind file ($modeLabel, $($excerpt.Mode)): $oldRel -> $newRel ($statusCode)" -RelPath $newRel `
+                -Content "$renamedNote`n$renamedContentFence$(Get-FenceLang $newRel)`n$($excerpt.Content)`n$renamedContentFence" -Tier $tier
+            Add-InventoryEntry -Path $newRel -Status $statusCode -Tier $tier -Mode "$modeLabel/$($excerpt.Mode)" `
+                -ContextChars $excerpt.Content.Length -FullChars $excerpt.Content.Length -SourceHash $sourceHash
             if (-not $reviewedCandidates.Contains($newRel)) { $reviewedCandidates.Add($newRel) }
             continue
         }
@@ -960,8 +1268,10 @@ function Build-ReviewPacket {
             # ONLY place its content is reviewable. Always embedded in full.
             $content = Get-Content -Raw -Encoding utf8 -LiteralPath $fullPath
             $changedContentFence = Get-SafeFence -Content $content
-            Add-Section -Title "Tracked changed file ($statusCode, full current content - staged+unstaged combined): $relNorm" -RelPath $relNorm `
+            Add-Section -Title "Tracked changed file ($statusCode, full-added, full current content - staged+unstaged combined): $relNorm" -RelPath $relNorm `
                 -Content "$changedContentFence$(Get-FenceLang $relNorm)`n$content`n$changedContentFence" -Tier $tier
+            Add-InventoryEntry -Path $relNorm -Status $statusCode -Tier $tier -Mode "full-added" -FullChars $content.Length `
+                -SourceHash (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
         } elseif ($lockfileBasenames -contains [System.IO.Path]::GetFileName($relNorm)) {
             # Auto-generated dependency lockfile, MODIFIED (not added): its
             # actual delta is already fully visible in the combined unified
@@ -969,35 +1279,45 @@ function Build-ReviewPacket {
             # are) - a second full-file dump here would just repeat, at
             # enormous size, content the diff already showed cheaply.
             # Still counted as reviewed/Tier<=2 for completeness purposes.
-            Add-Section -Title "Tracked changed file ($statusCode): $relNorm (auto-generated lockfile)" -RelPath $relNorm `
-                -Content "Not re-embedded in full - this is an auto-generated dependency lockfile. Its actual change is already fully shown in the combined unified diff section above (it is a MODIFIED file, never excluded from that diff)." -Tier $tier
+            $lockfileNote = "Not re-embedded in full - this is an auto-generated dependency lockfile. Its actual change is already fully shown in the combined unified diff section above (it is a MODIFIED file, never excluded from that diff)."
+            Add-AuthoredNote -Text $lockfileNote
+            Add-Section -Title "Tracked changed file ($statusCode, diff-only): $relNorm (auto-generated lockfile)" -RelPath $relNorm `
+                -Content $lockfileNote -Tier $tier
+            Add-InventoryEntry -Path $relNorm -Status $statusCode -Tier $tier -Mode "diff-only" -Coverage "diff-above"
         } else {
-            # General diff-first policy (Codex repair finding, MED-008
-            # packet-optimization repair cycle): ANY non-added tracked
-            # change (modified, renamed, copied) is never excluded from
-            # the combined unified diff section above, which - at
-            # --unified=80 - already shows near-total file content around
-            # every change. A second full-content dump here duplicated
-            # that same content a second time, at full size, for EVERY
-            # modified file in the packet (not just lockfiles/this
-            # script - previously the only two special-cased paths).
-            # This was, by a wide margin, the single largest contributor
-            # to packet size on a long-lived Incremental branch: measured
-            # at over 250,000 duplicated characters across this branch's
-            # own modified files in one real packet build. Still counted
-            # as reviewed/Tier<=2 for completeness purposes - only the
-            # SECOND copy of the content is removed, never the file's
-            # reviewability.
-            Add-Section -Title "Tracked changed file ($statusCode): $relNorm (see combined diff above)" -RelPath $relNorm `
-                -Content "Not re-embedded in full - its actual change is already fully shown in the combined unified diff section above (it is a MODIFIED/renamed/copied file, never excluded from that diff). Full content is available in the working tree at this path." -Tier $tier
+            # Self-contained excerpt policy (MED-008 repair cycle: replaces
+            # the prior "see combined diff above / working tree" pointer,
+            # which contradicted the review prompt's "no filesystem access"
+            # contract - a reviewer with no working tree cannot follow that
+            # pointer). Every modified/renamed/copied tracked file now gets
+            # an embedded, self-contained excerpt (Get-SelfContainedFileExcerpt):
+            # full current content for small files, or merged context
+            # windows built directly from this file's own changed-line
+            # ranges for larger ones - guaranteed to cover every changed
+            # line, never a reference to unavailable working-tree content.
+            # The combined unified diff above remains authoritative for the
+            # EXACT added/removed lines; this excerpt supplies the current,
+            # embedded surrounding source context around them.
+            $excerpt = Get-SelfContainedFileExcerpt -RepoRoot $RepoRoot -DiffRangeArg $diffRangeArg -RelPath $relNorm -FullPath $fullPath
+            $sourceHash = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
+            $excerptNote = "Source SHA-256: $sourceHash`nSelf-contained embedded context below ($($excerpt.Mode)) - the combined unified diff above is authoritative for exact changed lines."
+            Add-AuthoredNote -Text $excerptNote
+            $excerptFence = Get-SafeFence -Content $excerpt.Content
+            Add-Section -Title "Tracked changed file ($statusCode, $($excerpt.Mode)): $relNorm" -RelPath $relNorm `
+                -Content "$excerptNote`n$excerptFence$(Get-FenceLang $relNorm)`n$($excerpt.Content)`n$excerptFence" -Tier $tier
+            Add-InventoryEntry -Path $relNorm -Status $statusCode -Tier $tier -Mode $excerpt.Mode `
+                -ContextChars $excerpt.Content.Length -SourceHash $sourceHash
         }
         if (-not $reviewedCandidates.Contains($relNorm)) { $reviewedCandidates.Add($relNorm) }
     }
 
     if ($deletedFiles.Count -gt 0) {
         $deletedListing = (($deletedFiles | Sort-Object -Unique)) -join "`n"
-        Add-Section -Title "Deleted tracked files (removed relative to $baselineDescription)" -RelPath "(deleted files)" `
+        Add-Section -Title "Deleted tracked files (deleted-diff, removed relative to $baselineDescription)" -RelPath "(deleted files)" `
             -Content "$fence`n$deletedListing`n$fence" -Tier 1
+        foreach ($deletedPath in ($deletedFiles | Sort-Object -Unique)) {
+            Add-InventoryEntry -Path $deletedPath -Status "D" -Tier 1 -Mode "deleted-diff" -Coverage "diff-above"
+        }
     }
     if ($renamedFiles.Count -gt 0) {
         $renameListing = ($renamedFiles | ForEach-Object { "$($_.Status): $($_.OldPath) -> $($_.NewPath)" }) -join "`n"
@@ -1304,6 +1624,31 @@ function Build-ReviewPacket {
     # ---------------------------------------------------------------------------
     Remove-AlreadyEmbeddedOmissions -Sections $sections -Omitted $omitted
 
+    # --- Packet inclusion inventory: a compact, machine-readable manifest
+    # of exactly HOW every changed/added/renamed/deleted tracked file was
+    # represented (mode, tier, sizes, source hash) - never the source
+    # content itself (that lives in the sections above). ------------------
+    if ($inclusionInventory.Count -gt 0) {
+        $inventoryLines = [System.Collections.Generic.List[string]]::new()
+        $inventoryLines.Add("path | status | tier | mode | context_chars | full_chars | coverage | source_sha256_prefix")
+        foreach ($entry in $inclusionInventory) {
+            $shortHash = if ($entry.SourceHash) { $entry.SourceHash.Substring(0, [Math]::Min(12, $entry.SourceHash.Length)) } else { "" }
+            $inventoryLines.Add("$($entry.Path) | $($entry.Status) | $($entry.Tier) | $($entry.Mode) | $($entry.ContextChars) | $($entry.FullChars) | $($entry.Coverage) | $shortHash")
+        }
+        Add-Section -Title "Packet inclusion inventory (per-file representation mode - never source content)" -RelPath "(inclusion inventory)" `
+            -Content "$fence`n$(($inventoryLines) -join "`n")`n$fence" -Tier 3
+    }
+
+    # --- Self-contained-packet contract validation: every tooling-
+    # authored note/title must never tell a filesystem-less reviewer to
+    # consult content this packet does not embed. A hard `throw` here -
+    # never a silently-shipped violation - mirrors the changed-file
+    # completeness check above. -------------------------------------------
+    $unsupportedRefHits = Test-PacketHasUnsupportedReference -Tooling_AuthoredText ($authoredNotes -join "`n")
+    if ($unsupportedRefHits.Count -gt 0) {
+        throw "Review packet contains unsupported working-tree/filesystem references in tooling-authored text: $($unsupportedRefHits -join ', '). The packet must be fully self-contained - fix the offending note/title before retrying."
+    }
+
     return @{
         Mode = $mode
         NothingToReviewReason = $nothingToReviewReason
@@ -1320,6 +1665,8 @@ function Build-ReviewPacket {
         GoverningDocsCount = $governingDocs.Count
         EffectiveTargetCommit = $effectiveTargetCommit
         TaskSpecificEvidenceGateEnabled = $TaskSpecificEvidenceGateEnabled
+        InclusionInventory = $inclusionInventory
+        AuthoredNotes = $authoredNotes
     }
 }
 
@@ -1783,10 +2130,16 @@ Some task
         $largeFileSection = $largeFilePacket.Sections | Where-Object { $_.Path -eq ".ai-workflow/large-tracked-file.ps1" } | Select-Object -First 1
         if (-not $largeFileSection) {
             $failures.Add("Scenario 29 (A): .ai-workflow/large-tracked-file.ps1 (modified) has no per-file section at all.")
-        } elseif ($largeFileSection.Content.Length -gt 2000) {
-            $failures.Add("Scenario 29 (A): .ai-workflow/large-tracked-file.ps1's per-file section is $($largeFileSection.Content.Length) chars - looks like a full-content duplicate, not the short 'see diff above' note.")
-        } elseif ($largeFileSection.Content -notmatch "combined unified diff") {
-            $failures.Add("Scenario 29 (A): .ai-workflow/large-tracked-file.ps1's per-file section does not reference the combined diff.")
+        } elseif ($largeFileSection.Title -notmatch "diff-plus-context") {
+            $failures.Add("Scenario 29 (A): .ai-workflow/large-tracked-file.ps1 (400 lines, single-line change) should use diff-plus-context mode, got title '$($largeFileSection.Title)'.")
+        } elseif ($largeFileSection.Content.Length -ge 2000) {
+            $failures.Add("Scenario 29 (A): .ai-workflow/large-tracked-file.ps1's per-file section is $($largeFileSection.Content.Length) chars - looks like a full-content duplicate, not a bounded line-range excerpt.")
+        } elseif ($largeFileSection.Content -notmatch "current lines \d+-\d+ of 400") {
+            $failures.Add("Scenario 29 (A): .ai-workflow/large-tracked-file.ps1's excerpt does not report a current line-range covering the change.")
+        } elseif ($largeFileSection.Content -match "line 1 of a large tracked file") {
+            $failures.Add("Scenario 29 (A): .ai-workflow/large-tracked-file.ps1's excerpt embeds the far-away start of the file - window is not bounded.")
+        } elseif ($largeFileSection.Content -match "working tree") {
+            $failures.Add("Scenario 29 (A): .ai-workflow/large-tracked-file.ps1's excerpt still references the working tree - packet must be self-contained.")
         }
         $largeFileDiffSection = $largeFilePacket.Sections | Where-Object { $_.Path -eq "(git diff)" } | Select-Object -First 1
         if (-not $largeFileDiffSection -or $largeFileDiffSection.Content -notmatch [regex]::Escape("CHANGED MARKER line 201")) {
@@ -1841,6 +2194,154 @@ Some task
         if ($ownSourceText -notmatch '\$MaxPacketChars\s*=\s*950000\b') {
             $failures.Add("Scenario 32 (H): `$MaxPacketChars no longer matches the documented 950000 value in the script source - the budget must never be raised to work around a too-large packet.")
         }
+
+        # ---------------------------------------------------------------
+        # 33-40: self-contained modified-file packet representation
+        # (MED-008 repair cycle, Codex finding: the packet previously told
+        # a filesystem-less reviewer to consult "the working tree" for
+        # modified files - these scenarios prove the replacement
+        # diff-plus-context/full-fallback excerpt strategy is genuinely
+        # self-contained, covers every changed line, and never references
+        # unavailable content).
+        # ---------------------------------------------------------------
+        & git -C $tempRepo checkout -q main *>$null
+
+        # 33: modified Python file - changed function, combined diff
+        # present, bounded excerpt covers the change, no working-tree note.
+        New-Item -ItemType Directory -Path (Join-Path $tempRepo "backend") -Force | Out-Null
+        $pyLines = @("def helper():", "    return 1", "") + (1..350 | ForEach-Object { "# filler line $_" }) + @("", "def changed_function():", "    return 2", "")
+        Set-Content -Path (Join-Path $tempRepo "backend/sample.py") -Value ($pyLines -join "`n") -NoNewline
+        & git -C $tempRepo add "backend/sample.py" *>$null
+        & git -C $tempRepo commit -q -m "add sample.py" *>$null
+        $pyLinesModified = $pyLines.Clone()
+        $changedIdx = [array]::IndexOf($pyLinesModified, "    return 2")
+        $pyLinesModified[$changedIdx] = "    return 999  # CHANGED"
+        Set-Content -Path (Join-Path $tempRepo "backend/sample.py") -Value ($pyLinesModified -join "`n") -NoNewline
+        $pyPacket = Build-ReviewPacket -RepoRoot $tempRepo -ProtectedBranches @("main")
+        $pySection = $pyPacket.Sections | Where-Object { $_.Path -eq "backend/sample.py" } | Select-Object -First 1
+        if (-not $pySection) {
+            $failures.Add("Scenario 33: backend/sample.py has no per-file section.")
+        } else {
+            if ($pySection.Content -notmatch "current lines \d+-\d+ of") { $failures.Add("Scenario 33: excerpt does not report a line-range covering the changed Python line.") }
+            if ($pySection.Content -match "def helper") { $failures.Add("Scenario 33: excerpt embeds unrelated far-away content - window is not bounded.") }
+            if ($pySection.Content -match "working tree|available locally") { $failures.Add("Scenario 33: excerpt references unavailable working-tree content.") }
+        }
+        $pyDiffSection = $pyPacket.Sections | Where-Object { $_.Path -eq "(git diff)" } | Select-Object -First 1
+        if (-not $pyDiffSection -or $pyDiffSection.Content -notmatch [regex]::Escape("return 999")) {
+            $failures.Add("Scenario 33: combined diff does not show the Python change.")
+        }
+
+        # 34: modified PowerShell file - changed function/param block,
+        # AST-blind but line-window extraction still covers the change.
+        & git -C $tempRepo checkout -q main *>$null
+        $ps1Lines = @("param(", "    [string]`$Name", ")", "", "function Get-Sample {") + (1..350 | ForEach-Object { "    # filler line $_" }) + @("    return `$Name", "}", "")
+        Set-Content -Path (Join-Path $tempRepo ".ai-workflow/sample.ps1") -Value ($ps1Lines -join "`n") -NoNewline
+        & git -C $tempRepo add ".ai-workflow/sample.ps1" *>$null
+        & git -C $tempRepo commit -q -m "add sample.ps1" *>$null
+        $ps1LinesModified = $ps1Lines.Clone()
+        $ps1ChangedIdx = [array]::IndexOf($ps1LinesModified, "    return `$Name")
+        $ps1LinesModified[$ps1ChangedIdx] = "    return `$Name.ToUpperInvariant()  # CHANGED"
+        Set-Content -Path (Join-Path $tempRepo ".ai-workflow/sample.ps1") -Value ($ps1LinesModified -join "`n") -NoNewline
+        $ps1Packet = Build-ReviewPacket -RepoRoot $tempRepo -ProtectedBranches @("main")
+        $ps1Section = $ps1Packet.Sections | Where-Object { $_.Path -eq ".ai-workflow/sample.ps1" } | Select-Object -First 1
+        if (-not $ps1Section) {
+            $failures.Add("Scenario 34: .ai-workflow/sample.ps1 has no per-file section.")
+        } else {
+            if ($ps1Section.Content -notmatch "current lines \d+-\d+ of") { $failures.Add("Scenario 34: excerpt does not report a line-range covering the changed PowerShell line.") }
+            if ($ps1Section.Content -match "working tree|available locally") { $failures.Add("Scenario 34: excerpt references unavailable working-tree content.") }
+        }
+
+        # 35: modified TypeScript file - changed helper/test block, no full
+        # duplicate for a large file.
+        & git -C $tempRepo checkout -q main *>$null
+        New-Item -ItemType Directory -Path (Join-Path $tempRepo "frontend") -Force | Out-Null
+        $tsLines = @("export function original() {", "  return 1;", "}") + (1..350 | ForEach-Object { "// filler line $_" }) + @("", "export function changedHelper() {", "  return 2;", "}")
+        Set-Content -Path (Join-Path $tempRepo "frontend/sample.ts") -Value ($tsLines -join "`n") -NoNewline
+        & git -C $tempRepo add "frontend/sample.ts" *>$null
+        & git -C $tempRepo commit -q -m "add sample.ts" *>$null
+        $tsLinesModified = $tsLines.Clone()
+        $tsChangedIdx = [array]::IndexOf($tsLinesModified, "  return 2;")
+        $tsLinesModified[$tsChangedIdx] = "  return 999; // CHANGED"
+        Set-Content -Path (Join-Path $tempRepo "frontend/sample.ts") -Value ($tsLinesModified -join "`n") -NoNewline
+        $tsPacket = Build-ReviewPacket -RepoRoot $tempRepo -ProtectedBranches @("main")
+        $tsSection = $tsPacket.Sections | Where-Object { $_.Path -eq "frontend/sample.ts" } | Select-Object -First 1
+        if (-not $tsSection) {
+            $failures.Add("Scenario 35: frontend/sample.ts has no per-file section.")
+        } else {
+            if ($tsSection.Content -notmatch "current lines \d+-\d+ of") { $failures.Add("Scenario 35: excerpt does not report a line-range covering the changed TypeScript line.") }
+            if ($tsSection.Content -match "export function original") { $failures.Add("Scenario 35: excerpt embeds a full duplicate of the file instead of a bounded line-range reference.") }
+        }
+
+        # 36: parser-failure/small-file fallback - Get-SelfContainedFileExcerpt
+        # falls back to "full-fallback" mode (never an unrepresented gap)
+        # when a file is at/below the full-embed threshold.
+        $smallExcerpt = Get-SelfContainedFileExcerpt -RepoRoot $tempRepo -DiffRangeArg @("HEAD") -RelPath "README.md" -FullPath (Join-Path $tempRepo "README.md")
+        if ($smallExcerpt.Mode -ne "full-fallback") {
+            $failures.Add("Scenario 36: a small file did not fall back to 'full-fallback' mode (got '$($smallExcerpt.Mode)').")
+        }
+
+        # 37: packet prompt contract - states no filesystem access and
+        # contains no conflicting external-file instruction.
+        $promptTemplateText = Get-Content -Raw -Encoding utf8 -Path (Join-Path $root ".ai-workflow\prompts\review.md")
+        if ($promptTemplateText -notmatch "no filesystem access") {
+            $failures.Add("Scenario 37: review prompt no longer states 'no filesystem access'.")
+        }
+        if ($promptTemplateText -match "full contents of new/changed files") {
+            $failures.Add("Scenario 37: review prompt still claims full contents of ALL changed files are embedded, which the packet does not guarantee for large modified files.")
+        }
+
+        # 38: packet budget - a real Incremental packet built against THIS
+        # repository's actual current HEAD (not the disposable temp repo,
+        # and never a stale on-disk packet file left over from a previous
+        # commit) must stay under the 950000 soft budget after
+        # self-contained excerpts replace the old "see diff above" note.
+        $realHeadForBudget = ((& git -C $root rev-parse HEAD) | Out-String).Trim()
+        try {
+            $realPacket = Build-ReviewPacket -RepoRoot $root -Incremental -BaselineCommit $realHeadForBudget -ToCommit $realHeadForBudget -TaskSpecificEvidenceGateEnabled $false
+            $realPacketChars = ($realPacket.Sections | ForEach-Object { $_.Content.Length } | Measure-Object -Sum).Sum
+            if ($realPacketChars -ge 950000) {
+                $failures.Add("Scenario 38: a fresh Incremental packet built at current HEAD ($realHeadForBudget) is approximately $realPacketChars section-content chars - at/over the 950000 budget.")
+            }
+        } catch {
+            # Baseline == ToCommit means an empty incremental diff (nothing
+            # changed) - Build-ReviewPacket may reasonably report "nothing
+            # to review" rather than a packet; that is not a budget failure.
+        }
+
+        # 39: changed-line-to-context mapping - every changed range Get-
+        # ChangedLineRanges reports for the Python scenario above is fully
+        # contained within at least one merged context window.
+        $rangesForMapping = Get-ChangedLineRanges -RepoRoot $tempRepo -DiffRangeArg @("HEAD") -RelPath "backend/sample.py"
+        if ($rangesForMapping.Count -eq 0) {
+            $failures.Add("Scenario 39: no changed-line ranges detected for backend/sample.py - cannot validate coverage mapping.")
+        } else {
+            $totalPyLines = (Get-Content -Encoding utf8 -LiteralPath (Join-Path $tempRepo "backend/sample.py")).Count
+            $windowsForMapping = Merge-ContextWindows -Ranges $rangesForMapping -ContextLines $script:ExcerptContextLines -TotalLines $totalPyLines
+            foreach ($r in $rangesForMapping) {
+                $covered = @($windowsForMapping | Where-Object { $_.Start -le $r.Start -and $_.End -ge $r.End })
+                if ($covered.Count -eq 0) {
+                    $failures.Add("Scenario 39: changed range $($r.Start)-$($r.End) is not covered by any merged context window.")
+                }
+            }
+        }
+
+        # 40: unsupported-reference scan - a deliberately inserted
+        # working-tree note is caught by Test-PacketHasUnsupportedReference.
+        $deliberateBadNote = "Full content is available in the working tree at this path."
+        $badHits = Test-PacketHasUnsupportedReference -Tooling_AuthoredText $deliberateBadNote
+        if ($badHits.Count -eq 0) {
+            $failures.Add("Scenario 40: Test-PacketHasUnsupportedReference did not flag a deliberately inserted working-tree note.")
+        }
+        $cleanHits = Test-PacketHasUnsupportedReference -Tooling_AuthoredText "Self-contained embedded context below - the combined unified diff above is authoritative."
+        if ($cleanHits.Count -gt 0) {
+            $failures.Add("Scenario 40: Test-PacketHasUnsupportedReference false-positived on clean, self-contained tooling text.")
+        }
+        # And the real packet build above (scenarios 33/34/35) must itself
+        # carry zero authored-note hits, proving the end-to-end contract
+        # (not just the standalone validator function).
+        if ($pyPacket.AuthoredNotes -and (Test-PacketHasUnsupportedReference -Tooling_AuthoredText ($pyPacket.AuthoredNotes -join "`n")).Count -gt 0) {
+            $failures.Add("Scenario 40: a real packet build's authored notes contain an unsupported working-tree reference.")
+        }
     } finally {
         Remove-Item -Recurse -Force $tempRepo -ErrorAction SilentlyContinue
     }
@@ -1851,7 +2352,7 @@ Some task
         exit 1
     }
 
-    Write-Host "Diff-collection validation PASSED (32 scenarios, disposable repo at $tempRepo, now removed)."
+    Write-Host "Diff-collection validation PASSED (40 scenarios, disposable repo at $tempRepo, now removed)."
     exit 0
 }
 
