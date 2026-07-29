@@ -776,7 +776,16 @@ function Build-ReviewPacket {
         if ($fields[0] -eq "A") { $addedFilePaths.Add($fields[1]) }
     }
     $diffPathspecExclusions = $addedFilePaths | ForEach-Object { ":(exclude)$_" }
-    $fullDiffLines = & git -C $RepoRoot diff --no-ext-diff -M --unified=80 @diffRangeArg -- . @diffPathspecExclusions
+    # `reports/` (Codex repair finding, further double-embedding fix): the
+    # only tracked file under it is reports/quality-gates-latest.md, which
+    # is ALSO separately embedded via Get-CompactEvidence/Add-EvidenceSection
+    # below - a raw, uncommitted regeneration of that report (hundreds of
+    # lines, changing on every quality-gate run) has no business appearing
+    # a second time, in full, inside this general diff. $excludedTopLevelDirs
+    # already excludes "reports" from the general file-scanning/candidate
+    # collection above; this pathspec exclusion is the same exclusion
+    # applied to the raw diff command itself, which was never wired to it.
+    $fullDiffLines = & git -C $RepoRoot diff --no-ext-diff -M --unified=80 @diffRangeArg -- . @diffPathspecExclusions ":(exclude)reports"
     $fullDiff = ($fullDiffLines | Out-String).Trim()
     if ([string]::IsNullOrWhiteSpace($fullDiff)) { $fullDiff = "(empty relative to $baselineDescription, after excluding wholly-added files below - either no tracked-file changes at all, or every tracked change in range is itself a wholly-added file.)" }
     $addedFilesNote = if ($addedFilePaths.Count -gt 0) {
