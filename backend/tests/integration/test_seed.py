@@ -25,9 +25,11 @@ from app.seed import (
     _ROLE_ACCOUNTS,
     ISOLATION_OWNER_PASSWORD_ENV_VAR,
     ISOLATION_TENANT_SLUG,
+    MED008_APPOINTMENT_FIXTURE_NAMESPACE,
     PRIMARY_TENANT_SLUG,
     SUPPORTED_PATIENT_FACING_CHANNELS,
     SeedRefusedError,
+    _deterministic_fixture_appointment_id,
     seed,
 )
 from app.services.patient_service import PatientService
@@ -2002,3 +2004,375 @@ def test_seed_isolation_tenant_temporal_reconciliation_stays_isolated(db_session
         for a in db_session.query(Appointment).filter(Appointment.tenant_id == primary.id).all()
     }
     assert moved.id not in primary_appt_ids
+
+
+# --- Collision-proof deterministic appointment fixture identity
+# (MED-008 repair cycle, Codex finding): the OLD (patient, room, service
+# type) natural key could be satisfied by an ordinary UI-created
+# appointment for the same seeded patient that happened to reuse the
+# same seeded room/service pair - these tests prove the new exact,
+# deterministic-UUID identity can never be confused with any manually
+# created appointment, no matter how closely it resembles the fixture.
+
+
+def _create_manual_appointment(
+    db_session,
+    owner_context,
+    *,
+    patient_id,
+    provider_user_id,
+    room_id,
+    service_type_id,
+    starts_at,
+    status: AppointmentStatus | None = None,
+):
+    """Creates a real appointment through AppointmentService.create -
+    never a hand-inserted row - optionally transitioning it to a target
+    status, to simulate an operator's manual UI action that happens to
+    reuse the exact same patient/room/service/time/status as a seed
+    fixture."""
+    from app.services.appointment_service import AppointmentService
+
+    service = AppointmentService(db_session)
+    appointment = service.create(
+        owner_context,
+        provider_user_id=provider_user_id,
+        room_id=room_id,
+        service_type_id=service_type_id,
+        starts_at=starts_at,
+        ends_at=starts_at + timedelta(minutes=30),
+        patient_display_name=None,
+        patient_phone=None,
+        patient_email=None,
+        notes="Manually created via the calendar UI - not a seed fixture.",
+        patient_id=patient_id,
+    )
+    if status == AppointmentStatus.CONFIRMED:
+        appointment = service.confirm(owner_context, appointment.id, appointment.version)
+    return appointment
+
+
+def test_seed_creates_deterministic_appointment_ids_on_clean_seed(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    boyan = _boyan(db_session, primary)
+
+    ana_appt = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    boyan_appt = db_session.query(Appointment).filter(Appointment.patient_id == boyan.id).one()
+
+    assert ana_appt.id == _deterministic_fixture_appointment_id(primary.slug, "ana-scheduled")
+    assert boyan_appt.id == _deterministic_fixture_appointment_id(primary.slug, "boyan-confirmed")
+
+
+def test_seed_repeated_run_preserves_exact_deterministic_ids(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    ana_appt_before = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    id_before = ana_appt_before.id
+
+    seed(db_session, _test_settings())
+
+    ana_appt_after = db_session.query(Appointment).filter(Appointment.patient_id == ana.id).one()
+    assert ana_appt_after.id == id_before
+
+
+def test_deterministic_fixture_appointment_id_is_pure_and_stable():
+    """Same tenant slug + fixture key always derives the same UUID;
+    different tenant or different key derives a different one; the
+    derived UUID is a genuine version-5 UUID; never derived from any
+    mutable DB-generated value."""
+    a1 = _deterministic_fixture_appointment_id("internal-test-clinic", "ana-scheduled")
+    a2 = _deterministic_fixture_appointment_id("internal-test-clinic", "ana-scheduled")
+    assert a1 == a2
+    assert a1.version == 5
+
+    different_key = _deterministic_fixture_appointment_id("internal-test-clinic", "boyan-confirmed")
+    assert different_key != a1
+
+    different_tenant = _deterministic_fixture_appointment_id(
+        "internal-test-isolation", "ana-scheduled"
+    )
+    assert different_tenant != a1
+
+
+def test_deterministic_fixture_appointment_id_no_collision_across_full_manifest():
+    keys = [
+        "ana-scheduled",
+        "boyan-confirmed",
+        "vesela-cancelled",
+        "georgi-completed",
+        "dara-no-show",
+        "owner-scheduled",
+    ]
+    tenants = [PRIMARY_TENANT_SLUG, ISOLATION_TENANT_SLUG]
+    ids = {_deterministic_fixture_appointment_id(tenant, key) for tenant in tenants for key in keys}
+    assert len(ids) == len(tenants) * len(keys)
+
+
+def test_normal_api_created_appointment_gets_unrelated_random_id(db_session):
+    """A normal (non-seed) AppointmentService.create call - the same
+    path the public API route uses - never receives a deterministic
+    fixture id; it always gets the ordinary random uuid4 default."""
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_context = _owner_context(db_session, primary)
+    ana = _sms_preferring_patient(db_session, primary)
+    room, service_type = _ensure_room_and_service(db_session, primary)
+
+    manual = _create_manual_appointment(
+        db_session,
+        owner_context,
+        patient_id=ana.id,
+        provider_user_id=owner_context.user_id,
+        room_id=room.id,
+        service_type_id=service_type.id,
+        starts_at=datetime.now(UTC) + timedelta(days=11),
+    )
+
+    all_fixture_ids = {
+        _deterministic_fixture_appointment_id(primary.slug, key)
+        for key in (
+            "ana-scheduled",
+            "boyan-confirmed",
+            "vesela-cancelled",
+            "georgi-completed",
+            "dara-no-show",
+        )
+    }
+    assert manual.id not in all_fixture_ids
+
+
+def test_seed_manual_appointment_same_patient_room_service_does_not_suppress_fixture(db_session):
+    """The exact Codex-finding collision scenario: a manually created
+    appointment for a seeded patient, using the SAME room/service as the
+    seed's own managed fixture, must never be mistaken for it - deleting
+    the real fixture and rerunning seed must still recreate it, leaving
+    the manual appointment untouched and separate."""
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_context = _owner_context(db_session, primary)
+    ana = _sms_preferring_patient(db_session, primary)
+    room, service_type = _ensure_room_and_service(db_session, primary)
+
+    manual = _create_manual_appointment(
+        db_session,
+        owner_context,
+        patient_id=ana.id,
+        provider_user_id=owner_context.user_id,
+        room_id=room.id,
+        service_type_id=service_type.id,
+        starts_at=datetime.now(UTC) + timedelta(days=12),
+    )
+
+    fixture_id = _deterministic_fixture_appointment_id(primary.slug, "ana-scheduled")
+    real_fixture = db_session.query(Appointment).filter(Appointment.id == fixture_id).one()
+    _delete_appointment_and_dependents(db_session, real_fixture)
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "reconciled"
+    recreated = db_session.query(Appointment).filter(Appointment.id == fixture_id).one_or_none()
+    assert recreated is not None
+    still_manual = db_session.query(Appointment).filter(Appointment.id == manual.id).one()
+    assert still_manual.room_id == room.id
+    assert still_manual.service_type_id == service_type.id
+
+
+def test_seed_manual_appointment_same_patient_room_service_status_does_not_suppress_fixture(
+    db_session,
+):
+    """A manual appointment matching patient/room/service/status
+    (CONFIRMED, same as the fixture's own status) - short of the exact
+    deterministic id itself - must never be treated as the managed
+    fixture. Uses a different time slot than the real fixture: an exact
+    identical (room, time-range) pair for two blocking-status
+    appointments is independently rejected outright by this table's own
+    PostgreSQL exclusion constraint (`ex_appointments_room_overlap`, see
+    app.models.appointment) regardless of this identity mechanism - the
+    scenario this test isolates is the (patient, room, service, status)
+    RESEMBLANCE, not a literal double-booking of the same instant."""
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_context = _owner_context(db_session, primary)
+    boyan = _boyan(db_session, primary)
+    fixture_id = _deterministic_fixture_appointment_id(primary.slug, "boyan-confirmed")
+    real_fixture = db_session.query(Appointment).filter(Appointment.id == fixture_id).one()
+
+    manual = _create_manual_appointment(
+        db_session,
+        owner_context,
+        patient_id=boyan.id,
+        provider_user_id=real_fixture.provider_user_id,
+        room_id=real_fixture.room_id,
+        service_type_id=real_fixture.service_type_id,
+        starts_at=real_fixture.starts_at + timedelta(hours=2),
+        status=AppointmentStatus.CONFIRMED,
+    )
+    assert manual.status == AppointmentStatus.CONFIRMED
+    assert manual.id != fixture_id
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "already_seeded"
+    unchanged_fixture = db_session.query(Appointment).filter(Appointment.id == fixture_id).one()
+    assert unchanged_fixture.version == real_fixture.version
+    still_manual = db_session.query(Appointment).filter(Appointment.id == manual.id).one()
+    assert still_manual.status == AppointmentStatus.CONFIRMED
+
+
+def test_seed_manual_identical_appointment_is_never_rescheduled(db_session):
+    """A stale-dated manual appointment matching the fixture's own
+    patient/room/service/status must never be moved forward by temporal
+    reconciliation - only the exact deterministic fixture is eligible."""
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    owner_context = _owner_context(db_session, primary)
+    boyan = _boyan(db_session, primary)
+    fixture_id = _deterministic_fixture_appointment_id(primary.slug, "boyan-confirmed")
+    real_fixture = db_session.query(Appointment).filter(Appointment.id == fixture_id).one()
+
+    manual = _create_manual_appointment(
+        db_session,
+        owner_context,
+        patient_id=boyan.id,
+        provider_user_id=real_fixture.provider_user_id,
+        room_id=real_fixture.room_id,
+        service_type_id=real_fixture.service_type_id,
+        starts_at=datetime.now(UTC) + timedelta(days=9),
+        status=AppointmentStatus.CONFIRMED,
+    )
+    _age_appointment(db_session, manual, new_starts_at=datetime.now(UTC) - timedelta(days=1))
+    manual_version_before = manual.version
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "already_seeded"
+    manual_after = db_session.query(Appointment).filter(Appointment.id == manual.id).one()
+    assert manual_after.version == manual_version_before
+    assert manual_after.starts_at < datetime.now(UTC)  # still in the past - never touched
+
+
+def test_seed_reminders_point_to_exact_deterministic_fixture(db_session):
+    from app.models.notification_outbox import NotificationOutbox
+
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    boyan = _boyan(db_session, primary)
+    fixture_id = _deterministic_fixture_appointment_id(primary.slug, "boyan-confirmed")
+    boyan_appt = db_session.query(Appointment).filter(Appointment.patient_id == boyan.id).one()
+    assert boyan_appt.id == fixture_id
+
+    reminders = (
+        db_session.query(NotificationOutbox)
+        .filter(
+            NotificationOutbox.tenant_id == primary.id,
+            NotificationOutbox.aggregate_type == "appointment",
+            NotificationOutbox.event_type == "appointment.reminder_due",
+        )
+        .all()
+    )
+    boyan_reminders = [r for r in reminders if r.aggregate_id == fixture_id]
+    assert len(boyan_reminders) > 0
+    assert all(r.aggregate_id == fixture_id for r in boyan_reminders)
+
+
+def test_seed_email_capture_message_links_to_deterministic_fixture(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    boyan = _boyan(db_session, primary)
+    fixture_id = _deterministic_fixture_appointment_id(primary.slug, "boyan-confirmed")
+
+    email_messages = (
+        db_session.query(NotificationMessage)
+        .filter(
+            NotificationMessage.tenant_id == primary.id,
+            NotificationMessage.channel == NotificationChannel.EMAIL,
+            NotificationMessage.patient_id == boyan.id,
+        )
+        .all()
+    )
+    assert len(email_messages) > 0
+    assert all(m.appointment_id == fixture_id for m in email_messages)
+
+
+def test_seed_sms_capture_message_links_to_deterministic_fixture(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    ana = _sms_preferring_patient(db_session, primary)
+    fixture_id = _deterministic_fixture_appointment_id(primary.slug, "ana-scheduled")
+
+    sms_messages = (
+        db_session.query(NotificationMessage)
+        .filter(
+            NotificationMessage.tenant_id == primary.id,
+            NotificationMessage.channel == NotificationChannel.SMS,
+            NotificationMessage.patient_id == ana.id,
+        )
+        .all()
+    )
+    assert len(sms_messages) > 0
+    assert all(m.appointment_id == fixture_id for m in sms_messages)
+
+
+def test_seed_fixture_deletion_and_reseed_restores_same_deterministic_id(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    fixture_id = _deterministic_fixture_appointment_id(primary.slug, "vesela-cancelled")
+    original = db_session.query(Appointment).filter(Appointment.id == fixture_id).one()
+    _delete_appointment_and_dependents(db_session, original)
+    assert db_session.query(Appointment).filter(Appointment.id == fixture_id).one_or_none() is None
+
+    result = seed(db_session, _test_settings())
+
+    assert result["status"] == "reconciled"
+    recreated = db_session.query(Appointment).filter(Appointment.id == fixture_id).one()
+    assert recreated.id == fixture_id
+    assert recreated.status == AppointmentStatus.CANCELLED
+
+
+def test_seed_never_creates_duplicate_deterministic_fixture(db_session):
+    seed(db_session, _test_settings())
+    seed(db_session, _test_settings())
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    for key in (
+        "ana-scheduled",
+        "boyan-confirmed",
+        "vesela-cancelled",
+        "georgi-completed",
+        "dara-no-show",
+    ):
+        fixture_id = _deterministic_fixture_appointment_id(primary.slug, key)
+        count = db_session.query(Appointment).filter(Appointment.id == fixture_id).count()
+        assert count == 1
+
+
+def test_seed_isolation_and_primary_tenant_fixture_ids_never_collide(db_session):
+    seed(db_session, _test_settings())
+    primary = _primary_tenant(db_session)
+    isolation = db_session.query(Tenant).filter(Tenant.slug == ISOLATION_TENANT_SLUG).one()
+
+    primary_ids = {
+        a.id
+        for a in db_session.query(Appointment).filter(Appointment.tenant_id == primary.id).all()
+    }
+    isolation_ids = {
+        a.id
+        for a in db_session.query(Appointment).filter(Appointment.tenant_id == isolation.id).all()
+    }
+    assert primary_ids.isdisjoint(isolation_ids)
+    isolation_fixture_id = _deterministic_fixture_appointment_id(
+        ISOLATION_TENANT_SLUG, "owner-scheduled"
+    )
+    assert isolation_fixture_id in isolation_ids
+    assert isolation_fixture_id not in primary_ids
+
+
+def test_med008_appointment_fixture_namespace_is_a_fixed_stable_constant():
+    """The namespace UUID itself must never change silently - a change
+    would re-derive every fixture id and orphan every existing
+    deployment's managed fixtures against their reminder/notification
+    history."""
+    assert str(MED008_APPOINTMENT_FIXTURE_NAMESPACE) == "6f6e2b9a-6f0b-4b8e-9c1d-2f1a7d3e9b40"

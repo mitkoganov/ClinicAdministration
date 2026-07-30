@@ -699,13 +699,18 @@ begins.
 * **Threat: appointment fixture reconciliation matching "any appointment
   for this patient", letting a manually created appointment mask a
   missing seed fixture (Codex repair finding, MED-008 repair cycle 6).**
-  Each seeded patient's ONE designated fixture is now identified by the
-  fixed (room, service type) combination the seed always uses for it,
-  never merely by the patient having any appointment at all - a manually
-  created appointment for the same patient (a different room/service) is
-  never mistaken for the seed's own fixture, is never modified by a
-  reconciliation run, and a genuinely deleted seed fixture is still
-  reliably recreated.
+  Superseded by a stronger fix (MED-008 repair cycle, later Codex
+  finding): the interim (room, service type) heuristic could itself
+  still be satisfied by a manually created appointment for the same
+  seeded patient that happened to reuse the same seeded room/service
+  pair. Each seeded patient's ONE designated fixture is now identified
+  by an explicit, deterministic UUIDv5 (a fixed namespace constant plus
+  `"<tenant-slug>:<fixture-key>"`) - internal-only, never a public API
+  input, never patient-visible - so no manually/UI-created appointment,
+  regardless of how closely it resembles the fixture (same patient,
+  room, service, time, or even status), can ever be mistaken for it. A
+  genuinely deleted seed fixture is still reliably recreated under the
+  exact same id.
 * **Threat: the internal test environment only ever proving EMAIL
   channel behavior, leaving SMS completely unseeded and unverified
   (Codex repair finding, MED-008 repair cycle).** `app.seed` now creates

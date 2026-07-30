@@ -128,7 +128,17 @@ class AppointmentRepository:
         created_by_user_id: uuid.UUID,
         patient_id: uuid.UUID | None = None,
         status: AppointmentStatus | None = None,
+        appointment_id: uuid.UUID | None = None,
     ) -> Appointment:
+        # `appointment_id` (internal-only - see AppointmentService.
+        # create's own `appointment_id` parameter, used exclusively by
+        # app.seed's collision-proof deterministic fixture identity):
+        # omitted entirely from the constructor call unless explicitly
+        # given, so the column's own `default=uuid.uuid4` (see
+        # app.models.appointment.Appointment.id) still applies for every
+        # normal caller - passing `id=None` explicitly here would
+        # suppress that default and attempt a NULL primary key insert
+        # instead.
         appointment = Appointment(
             tenant_id=tenant_id,
             provider_user_id=provider_user_id,
@@ -144,6 +154,7 @@ class AppointmentRepository:
             created_by_user_id=created_by_user_id,
             version=1,
             **({"status": status} if status is not None else {}),
+            **({"id": appointment_id} if appointment_id is not None else {}),
         )
         self._db.add(appointment)
         self._db.flush()

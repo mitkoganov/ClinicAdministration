@@ -144,23 +144,43 @@ unchanged for every real API route) that `app.seed` alone uses, so the
 seed's own single commit/rollback is the only transaction boundary for
 the whole run.
 
-**Stable appointment fixture identity** (same repair cycle): each seeded
-patient's ONE designated appointment is identified by the fixed (room,
-service type) combination the seed always uses for it - never merely
-"does this patient have any appointment at all". A manually created
-appointment for a seeded patient (e.g. testing a different room/service
-by hand through the UI) is never mistaken for the seed's own fixture and
-is never touched by a later reconciliation run; if the seed's own
-fixture is later deleted, a rerun recreates exactly that one, without
-duplicating or disturbing any manually created appointment. Deliberately
-excludes the scheduled time from that identity, since a fixture's
-`starts_at` is always relative to whenever it was actually created - a
-rerun days or weeks later still recognizes the same fixture rather than
-creating a duplicate at a new time. To see the pristine, original seed
-lifecycle states again after testing, reset the environment to a clean
-database (see "Resetting" below) rather than expecting a reseed to
-restore them - reconciliation only ever recreates what is missing, it
-never resets what is present back to its original state.
+**Collision-proof managed appointment fixture identity** (MED-008 repair
+cycle, Codex finding): each seeded patient's ONE designated appointment
+fixture is identified by an explicit, deterministic UUIDv5 - derived
+from a fixed internal namespace constant plus `"<tenant-slug>:<fixture-
+key>"` (e.g. `"internal-test-clinic:boyan-confirmed"`) - never a
+heuristic composite of (patient, room, service type). The earlier
+(room, service type)-based identity could be satisfied by an ordinary
+appointment created through the real UI for the same seeded patient
+that happened to reuse the same seeded room/service pair (e.g. an
+operator testing "book with a different provider" by hand), causing a
+reseed to mistake that manual record for the managed fixture. A
+deterministic UUID cannot be produced by the normal create flow (the
+public API never accepts an appointment id - only `app.seed` derives
+and passes one internally), so no manually or UI-created appointment -
+regardless of how closely it resembles the fixture (same patient, room,
+service, time, even the same status) - can ever be mistaken for it. The
+fixture keys currently in use: `ana-scheduled`, `boyan-confirmed`,
+`vesela-cancelled`, `georgi-completed`, `dara-no-show` (primary tenant),
+and `owner-scheduled` (isolation tenant). Deterministic ids are never
+public API input and never patient-visible - the `id` column already
+exists on every appointment and is never shown to patients; no
+migration was needed since `Appointment.id` already accepts an explicit
+value at insert time.
+
+A pre-existing appointment seeded by an EARLIER version of this module
+(matched by the old room/service heuristic, never inserted under the
+new deterministic id) is invisible to the new exact-id lookup - it is
+never touched, reused, or deleted; a fresh, separate deterministic
+fixture is created alongside it. This is deliberate, migration-free
+legacy coexistence: on a long-running persistent environment upgraded
+across this change, expect one extra (harmless, clearly synthetic)
+appointment per pre-existing fixture until the environment is reset. To
+see the pristine, original seed lifecycle states again after testing,
+reset the environment to a clean database (see "Resetting" below)
+rather than expecting a reseed to restore them - reconciliation only
+ever recreates what is missing, it never resets what is present back to
+its original state.
 
 **Future-managed fixtures stay in a valid future window** (Codex repair
 finding, MED-008 repair cycle 7): Ana's `scheduled` and Boyan's

@@ -98,6 +98,46 @@ logger = logging.getLogger("seed")
 PRIMARY_TENANT_SLUG = "internal-test-clinic"
 ISOLATION_TENANT_SLUG = "internal-test-isolation"
 
+# Collision-proof managed-appointment fixture identity (MED-008 repair
+# cycle, Codex finding): the previous natural key - (patient, room,
+# service type) - could be matched by an ordinary UI-created appointment
+# for the same seeded patient that happened to reuse the same seeded
+# room/service pair, causing the seed to mistake an operator's manual
+# record for its own managed fixture (reschedule it, treat it as capture
+# evidence, or skip recreating the real fixture entirely).
+#
+# Every managed fixture now gets an explicit, deterministic UUIDv5,
+# derived from a fixed namespace + `"<tenant-slug>:<fixture-key>"` - the
+# SAME tenant+key always derives the SAME UUID (stable across reruns,
+# account/provider recreation, and even a deleted-and-recreated
+# fixture), while a `uuid4()`-random appointment created through the
+# real UI has a collision probability against any one fixed UUIDv5 that
+# is the same as two random UUIDs colliding (effectively zero - not
+# "unlikely", genuinely infeasible). This is internal-only: never a
+# public API input (see AppointmentService.create's own `appointment_id`
+# parameter, never wired to `AppointmentCreate`/any request schema), and
+# never a patient-visible field - the id column already exists on every
+# appointment and is never shown to patients.
+#
+# No migration needed: `Appointment.id` already accepts an explicit value
+# at construction (see AppointmentRepository.create's own `appointment_id`
+# parameter) - the column's `default=uuid.uuid4` only ever applies when no
+# explicit id is supplied, exactly as every other caller (the public API)
+# continues to do.
+MED008_APPOINTMENT_FIXTURE_NAMESPACE = uuid.UUID("6f6e2b9a-6f0b-4b8e-9c1d-2f1a7d3e9b40")
+
+
+def _deterministic_fixture_appointment_id(tenant_slug: str, fixture_key: str) -> uuid.UUID:
+    """UUIDv5 derived from this repository's own fixed namespace constant
+    plus `"<tenant-slug>:<fixture-key>"` - deliberately never derived from
+    any mutable DB-generated UUID (patient id, provider id, tenant id),
+    which could change across an account/tenant recreation and would
+    silently "lose" the fixture's identity. `tenant_slug`/`fixture_key`
+    are this module's own fixed, stable string constants, never anything
+    read from the database."""
+    return uuid.uuid5(MED008_APPOINTMENT_FIXTURE_NAMESPACE, f"{tenant_slug}:{fixture_key}")
+
+
 # Role -> (email local-part, display name, required env-var name). Every
 # password comes EXCLUSIVELY from the environment - see
 # `_require_password` below. There is deliberately no source/committed
@@ -609,12 +649,22 @@ def _reschedule_stale_future_fixture(
     )
 
 
+def _get_appointment_by_id(
+    db: Session, tenant_id: uuid.UUID, appointment_id: uuid.UUID
+) -> Appointment | None:
+    return (
+        db.query(Appointment)
+        .filter(Appointment.id == appointment_id, Appointment.tenant_id == tenant_id)
+        .one_or_none()
+    )
+
+
 def _ensure_appointment(
     appointment_service: AppointmentService,
-    patient_service: PatientService,
     db: Session,
     context: TenantContext,
     *,
+    fixture_id: uuid.UUID,
     patient_id: uuid.UUID,
     provider_user_id: uuid.UUID,
     room_id: uuid.UUID,
@@ -623,50 +673,32 @@ def _ensure_appointment(
     notes: str,
     transition: str,
 ) -> tuple[Any, bool, bool]:
-    """Natural key (Codex repair finding, MED-008 repair cycle 6): the
-    (patient, room, service type) combination the seed always uses for
-    this patient's ONE designated fixture appointment - never merely
-    "does this patient have any appointment at all". This matters because
-    a manually created appointment for the SAME seeded patient (e.g. an
-    operator testing "book with a different room/service" by hand) must
-    never be mistaken for the seed's own fixture, and a deleted/replaced
-    fixture must still be reliably found-missing and recreated.
+    """Identity (MED-008 repair cycle, Codex finding: collision-proof
+    fixture identity) is now the exact, deterministic `fixture_id` itself
+    - an explicit primary-key lookup, never a heuristic composite of
+    (patient, room, service type) a manually created appointment for the
+    same seeded patient/room/service could accidentally satisfy. Every
+    OTHER appointment in the tenant - regardless of how closely it
+    resembles this fixture (same patient, same room, same service, even
+    the same time/status) - can never match here, since it was never
+    inserted under this exact id. See `_deterministic_fixture_appointment_id`
+    for how `fixture_id` itself is derived.
 
-    Deliberately EXCLUDES `provider_user_id` from the identity, even
-    though the seed always books the same provider (the tenant owner):
-    `_ensure_account` recreates a deleted account under a brand-new
-    UUID (see its own docstring), so a provider account that was deleted
-    and reconciled back would otherwise change the "identity" of an
-    appointment that never actually needed recreating, causing this
-    function to try to double-book the same room/time and fail with a
-    room-overlap conflict - room/service type, by contrast, are reused
-    in place by `_ensure_room`/`_ensure_service_type` (never recreated
-    under a new id once they exist), so they stay stable across reruns.
-
-    Deliberately excludes `starts_at` too: the fixture's scheduled time
-    is always relative to whenever it was actually created (`now() +
-    minutes_ahead`, see below), so a rerun a day/week later must still
-    recognize the SAME fixture rather than creating a duplicate at a new
-    time - no schema change/migration and no patient-visible `notes`
-    marker are used, per this task's explicit constraints; every field
-    used here already exists and is never shown to patients.
+    A pre-existing appointment that matches the OLD (patient, room,
+    service type) heuristic but was never created under this deterministic
+    id (i.e. seeded by an earlier version of this module, or genuinely a
+    manual/legacy row) is invisible to this lookup - it is never touched,
+    never reused, and never deleted; a fresh, separate deterministic
+    fixture is created alongside it (see docs/internal-testing.md
+    "Managed appointment fixture identity" for this documented, migration-
+    free legacy-coexistence policy).
 
     Returns `(appointment, created, rescheduled)` - `rescheduled` is
     `True` only when an existing, otherwise-untouched fixture was moved
     forward because it had drifted stale (see the temporal contract
     above `_ensure_appointment`); `created` and `rescheduled` are never
     both `True` at once."""
-    existing_appts, _total = patient_service.list_appointments(
-        context, patient_id, limit=50, offset=0
-    )
-    seed_fixture = next(
-        (
-            appt
-            for appt in existing_appts
-            if appt.room_id == room_id and appt.service_type_id == service_type_id
-        ),
-        None,
-    )
+    seed_fixture = _get_appointment_by_id(db, context.tenant_id, fixture_id)
     if seed_fixture is not None:
         if seed_fixture.status in _FUTURE_MANAGED_STATUSES and _is_future_fixture_stale(
             seed_fixture
@@ -693,6 +725,7 @@ def _ensure_appointment(
         notes=notes,
         patient_id=patient_id,
         commit=False,
+        appointment_id=fixture_id,
     )
 
     if transition == "confirmed":
@@ -728,18 +761,20 @@ def _ensure_appointment(
     return appointment, True, False
 
 
-# (first, last, suffix, email, minutes_ahead, transition, notes) for each
-# of the five primary-tenant patients - the fixed natural keys reconciled
-# independently by `_ensure_patient`/`_ensure_appointment` above.
-# (first, last, suffix, email, minutes_ahead, transition, notes, channel)
-# - `channel` picks which notification channel THIS patient's messages
-# dispatch through (see `_ensure_patient_notification_channel`): exactly
-# one patient (Ana Testova, the scheduled/first one) is SMS, proving SMS
-# capture coverage end-to-end; the rest stay on the EMAIL default -
-# proving EMAIL coverage remains intact too (Codex repair finding,
-# MED-008 repair cycle: per-supported-channel capture evidence, not
-# email-only).
-_PRIMARY_PATIENT_SPECS: list[tuple[str, str, str, str, int, str, str, NotificationChannel]] = [
+# (first, last, suffix, email, minutes_ahead, transition, notes, channel,
+# fixture_key) for each of the five primary-tenant patients - the fixed
+# natural keys reconciled independently by `_ensure_patient`/
+# `_ensure_appointment` above. `channel` picks which notification channel
+# THIS patient's messages dispatch through (see
+# `_ensure_patient_notification_channel`): exactly one patient (Ana
+# Testova, the scheduled/first one) is SMS, proving SMS capture coverage
+# end-to-end; the rest stay on the EMAIL default - proving EMAIL coverage
+# remains intact too (Codex repair finding, MED-008 repair cycle: per-
+# supported-channel capture evidence, not email-only). `fixture_key` is
+# this fixture's stable half of the deterministic appointment identity
+# (see `_deterministic_fixture_appointment_id`) - paired with the tenant
+# slug, never with anything mutable/DB-generated.
+_PRIMARY_PATIENT_SPECS: list[tuple[str, str, str, str, int, str, str, NotificationChannel, str]] = [
     (
         "Ana",
         "Testova",
@@ -749,6 +784,7 @@ _PRIMARY_PATIENT_SPECS: list[tuple[str, str, str, str, int, str, str, Notificati
         "scheduled",
         "Synthetic internal-test appointment.",
         NotificationChannel.SMS,
+        "ana-scheduled",
     ),
     (
         "Boyan",
@@ -759,6 +795,7 @@ _PRIMARY_PATIENT_SPECS: list[tuple[str, str, str, str, int, str, str, Notificati
         "confirmed",
         "Synthetic internal-test appointment.",
         NotificationChannel.EMAIL,
+        "boyan-confirmed",
     ),
     (
         "Vesela",
@@ -769,6 +806,7 @@ _PRIMARY_PATIENT_SPECS: list[tuple[str, str, str, str, int, str, str, Notificati
         "cancelled",
         "Synthetic internal-test appointment.",
         NotificationChannel.EMAIL,
+        "vesela-cancelled",
     ),
     (
         "Georgi",
@@ -779,6 +817,7 @@ _PRIMARY_PATIENT_SPECS: list[tuple[str, str, str, str, int, str, str, Notificati
         "completed",
         "Synthetic internal-test appointment.",
         NotificationChannel.EMAIL,
+        "georgi-completed",
     ),
     (
         "Dara",
@@ -789,6 +828,7 @@ _PRIMARY_PATIENT_SPECS: list[tuple[str, str, str, str, int, str, str, Notificati
         "no_show",
         "Synthetic internal-test appointment.",
         NotificationChannel.EMAIL,
+        "dara-no-show",
     ),
 ]
 
@@ -884,6 +924,7 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
         transition,
         notes,
         channel,
+        fixture_key,
     ) in _PRIMARY_PATIENT_SPECS:
         patient, patient_created = _ensure_patient(
             patient_service,
@@ -904,11 +945,12 @@ def _reconcile_primary_tenant(db: Session, passwords: dict[str, str] | None) -> 
             channel_preferences_created += 1
         else:
             existing_patient_preferences_preserved += 1
+        fixture_id = _deterministic_fixture_appointment_id(tenant.slug, fixture_key)
         appointment, appointment_created, appointment_rescheduled = _ensure_appointment(
             appointment_service,
-            patient_service,
             db,
             owner_context,
+            fixture_id=fixture_id,
             patient_id=patient.id,
             provider_user_id=owner.id,
             room_id=room.id,
@@ -1072,9 +1114,9 @@ def _reconcile_isolation_tenant(db: Session, passwords: dict[str, str] | None) -
     )
     appointment, appointment_created, appointment_rescheduled = _ensure_appointment(
         appointment_service,
-        patient_service,
         db,
         owner_context,
+        fixture_id=_deterministic_fixture_appointment_id(tenant.slug, "owner-scheduled"),
         patient_id=patient.id,
         provider_user_id=account.id,
         room_id=room.id,

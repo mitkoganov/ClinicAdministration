@@ -1191,10 +1191,14 @@ internal environment — never a production deployment (none exists).
   unchanged for every real API route) that only `app.seed` uses, so the
   seed's own single commit/rollback is the whole run's only transaction
   boundary. Each seeded patient's ONE fixture appointment is reconciled
-  by a stable (room, service type) identity (same repair cycle), not
-  merely "does this patient have any appointment" - a manually created
-  appointment for the same patient is never mistaken for the seed's own
-  fixture and is never touched by a rerun. The two "future-managed"
+  by an explicit, deterministic UUIDv5 identity (MED-008 repair cycle,
+  Codex finding: replaces an earlier (room, service type) heuristic a
+  manually created appointment for the same patient/room/service could
+  satisfy by accident) - derived from a fixed namespace constant plus
+  `"<tenant-slug>:<fixture-key>"`, internal-only (never a public API
+  input, never patient-visible), so no manually/UI-created appointment
+  can ever be mistaken for the managed fixture regardless of how closely
+  it resembles it. The two "future-managed"
   fixtures (Ana's `scheduled`, Boyan's `confirmed`) are additionally
   reconciled back into a valid future window (24h-30 days ahead) on every
   run (Codex repair finding, MED-008 repair cycle 7) via the real

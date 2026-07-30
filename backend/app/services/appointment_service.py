@@ -457,6 +457,7 @@ class AppointmentService:
         override_availability: bool = False,
         override_reason: str | None = None,
         commit: bool = True,
+        appointment_id: uuid.UUID | None = None,
     ) -> Appointment:
         """`commit=False` (internal use only - see `app.seed`'s atomic
         reconciliation transaction) flushes the new row, the notification
@@ -470,7 +471,14 @@ class AppointmentService:
         session). Never used by any production API route, which always
         keeps the default `commit=True` (unchanged, per-request
         commit-then-audit behavior, including its own local rollback on a
-        genuine overlap conflict)."""
+        genuine overlap conflict).
+
+        `appointment_id` (internal-only, MED-008 repair cycle: collision-
+        proof seed fixture identity) lets `app.seed` insert a fixture
+        under a deterministic UUIDv5 it already derived, rather than the
+        random `uuid4` every normal caller gets - NEVER exposed on the
+        public `AppointmentCreate` request schema/API route, which never
+        passes this argument and always gets the random default."""
         try:
             require_role(context, CALENDAR_WRITE_ROLES)
 
@@ -596,6 +604,7 @@ class AppointmentService:
                 created_by_user_id=context.user_id,
                 patient_id=patient_id,
                 status=initial_status,
+                appointment_id=appointment_id,
             )
         except IntegrityError as exc:
             constraint = _overlap_constraint_name(exc)
