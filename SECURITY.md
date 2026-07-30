@@ -581,6 +581,167 @@ begins.
   call), so this is forward-looking documentation for a future real
   provider, not an active gap today.
 
+## Internal test environment threat model (MED-008)
+
+* **Threat: real patient data entering the internal test environment.**
+  A visible `INTERNAL TEST ENVIRONMENT` banner (gated by an explicit
+  `NEXT_PUBLIC_ENVIRONMENT_NAME=test` flag, never inferred from
+  `NODE_ENV`) and a synthetic-data warning on the patient-creation form
+  reduce this risk; the seed data itself uses only the reserved
+  `example.test` domain and obviously-fake identifiers. This is a
+  process/UX control, not a backend validation rule — the backend does
+  not (and should not) reject a well-formed but real-looking phone
+  number, since it has no way to distinguish "real" from "realistic
+  synthetic" data.
+* **Threat: a real browser session being silently unable to
+  authenticate cross-origin.** Building this environment's end-to-end
+  test suite surfaced a genuine, previously-undiscovered gap: no
+  `CORSMiddleware` existed anywhere in this codebase, so a real browser
+  at the frontend's origin could not exchange the session cookie with
+  the backend's origin at all (different port = different origin to a
+  browser, even on the same host). Fixed with an explicit, allowlist-
+  only `Settings.cors_allowed_origins` (never a wildcard - required
+  alongside `allow_credentials=True` for the session cookie) - empty by
+  default, so no existing deployment's behavior changes unless it
+  explicitly configures an origin.
+* **Threat: the internal test environment's data being reachable from
+  the public internet by default.** Compose port publishing binds to
+  the host only by default (no `0.0.0.0` binding is configured); a
+  private-LAN exposure mode is documented as explicit future scope only,
+  never enabled by default.
+* **Threat: destructive tooling (reset/restore) running against the
+  wrong database.** `run-reset-test-environment.ps1` requires an
+  explicit `-ConfirmReset` switch and targets only the exact named
+  `postgres-test-env-data` Postgres volume (never a wildcard, never
+  `docker volume prune`); `run-restore-test-environment.ps1` requires
+  `-ConfirmRestore` and a matching compose-project-name sanity check
+  before it will `DROP DATABASE`. Neither is reachable from any API
+  endpoint - both are operator-invoked scripts only.
+* **Threat: seed data being created outside a safe environment.**
+  `python -m app.seed` refuses outright unless `settings.environment in
+  ("development", "test")` AND `settings.seed_enabled` is `True` -
+  checked both at `Settings` construction time
+  (`Settings._validate_seed_enabled`) and again at the point of use in
+  `app.seed._require_seed_allowed` (defense in depth). It is a CLI/
+  one-shot Compose service invocation only, never a public HTTP
+  endpoint.
+* **Threat: a committed test-account credential (Codex repair finding,
+  MED-008 repair cycle).** Every seeded account's password comes
+  EXCLUSIVELY from an environment variable
+  (`SEED_OWNER_PASSWORD`/`SEED_MANAGER_PASSWORD`/`SEED_OPERATOR_PASSWORD`/
+  `SEED_CONTENT_EDITOR_PASSWORD`/`SEED_AUDITOR_PASSWORD`/
+  `SEED_ISOLATION_OWNER_PASSWORD`) - there is no source-level fallback
+  literal anywhere (`app.seed`, the smoke-test script, or the Playwright
+  E2E helpers), and `.env.test-environment.example` ships only the
+  non-functional `SET_ME` placeholder, which the seed/smoke/E2E all
+  explicitly reject. `app.seed._require_password` validates every
+  variable (present, non-empty, not a placeholder marker, satisfies the
+  same password policy every real account uses) BEFORE any database
+  write begins - a single missing/invalid variable refuses the entire
+  seed run with zero partial mutation. Every failure message names only
+  the offending variable, never its value.
+* **Threat: credential/secret leakage via backup or log output.**
+  `run-backup-test-environment.ps1` runs `pg_dump` INSIDE the postgres
+  container via `docker compose exec` - no password is ever passed on
+  this repository's own script command lines, and no credential appears
+  in the generated backup filename. Backend/worker/migration-runner/
+  seed logs never include passwords, session cookies, CSRF tokens,
+  encryption keys, raw patient identifiers, raw phone/email values,
+  rendered notification bodies, or full database connection URLs (see
+  "Logging" below, unchanged by this task).
+* **Not new scope**: role enforcement, tenant isolation, encrypted
+  sensitive fields, and masked frontend views are all already
+  implemented (MED-002 through MED-007) and unchanged by this task -
+  MED-008 only proves them end-to-end through a real browser session
+  rather than adding new authorization logic.
+* **Threat: a documented setup flow that silently does not do what the
+  docs say (Codex repair finding, MED-008 repair cycle).** The guide told
+  operators to create `.env.test-environment`, but no Compose invocation
+  in any script or doc actually passed `--env-file` to read it - Docker
+  Compose only auto-loads a plain `.env`. Fixed by wiring
+  `--env-file <path>` (default `.env.test-environment`, an `-EnvFile`
+  parameter on every Compose-invoking script) into every documented and
+  scripted invocation; each such script now refuses outright, before
+  touching anything, if the resolved file does not exist. A safe,
+  read-only, non-evaluating parser (`.ai-workflow/scripts/lib/EnvFile.
+  ps1`'s `Import-TestEnvFile`, and `frontend/e2e/load-test-env-file.ts`'s
+  `loadTestEnvFileIfPresent`) fills in the same file's values for the two
+  processes that talk to the running stack directly rather than through
+  Compose (the smoke test, and Playwright) - neither ever logs a value,
+  neither ever overwrites a variable already exported in the calling
+  shell, and both are a silent no-op when the file is absent.
+* **Threat: `seed()` treating "the primary tenant exists" as proof the
+  entire dataset is present (Codex repair finding, MED-008 repair
+  cycle).** A partially-missing environment (e.g. the isolation tenant,
+  or one role account, deleted) used to be stuck until a destructive
+  reset, since a rerun of the seed no-opped on the primary tenant alone.
+  `app.seed` now reconciles every managed tenant/account/membership/
+  scheduling-record/patient/appointment independently by a stable
+  natural key (slug/email/code/day-of-week) and reports `seeded`/
+  `reconciled`/`already_seeded` accordingly - never a duplicate, never an
+  overwrite of an existing row's fields (in particular, an existing
+  account's password is never reset by a reconciliation run - see
+  `docs/internal-testing.md` → "Rotation"), and never touches a record an
+  operator created manually through the UI.
+* **Threat: a failed seed run leaving a partially-seeded, inconsistent
+  environment (Codex repair finding, MED-008 repair cycle 6).**
+  `PatientService`/`AppointmentService` normally commit as each call
+  completes (correct for a real per-request API call), so a failure
+  partway through the seed's patient/appointment loop used to be able to
+  leave earlier patients/appointments permanently persisted even though
+  the run as a whole failed. Both services now accept an internal-only
+  `commit=False` (default `True`, unchanged for every production API
+  route - this never weakens or changes any existing endpoint's
+  behavior) that only `app.seed` uses, making `seed()`'s own single
+  commit/rollback the sole transaction boundary for the entire run - a
+  failure at any point rolls back everything from that run, never a
+  partial dataset.
+* **Threat: appointment fixture reconciliation matching "any appointment
+  for this patient", letting a manually created appointment mask a
+  missing seed fixture (Codex repair finding, MED-008 repair cycle 6).**
+  Superseded by a stronger fix (MED-008 repair cycle, later Codex
+  finding): the interim (room, service type) heuristic could itself
+  still be satisfied by a manually created appointment for the same
+  seeded patient that happened to reuse the same seeded room/service
+  pair. Each seeded patient's ONE designated fixture is now identified
+  by an explicit, deterministic UUIDv5 (a fixed namespace constant plus
+  `"<tenant-slug>:<fixture-key>"`) - internal-only, never a public API
+  input, never patient-visible - so no manually/UI-created appointment,
+  regardless of how closely it resembles the fixture (same patient,
+  room, service, time, or even status), can ever be mistaken for it. A
+  genuinely deleted seed fixture is still reliably recreated under the
+  exact same id.
+* **Threat: the internal test environment only ever proving EMAIL
+  channel behavior, leaving SMS completely unseeded and unverified
+  (Codex repair finding, MED-008 repair cycle).** `app.seed` now creates
+  one reminder rule per entry in `SUPPORTED_PATIENT_FACING_CHANNELS`
+  (sourced from the same `NotificationChannel` enum every other layer
+  uses, never a hand-maintained duplicate list) and ensures at least one
+  seeded patient prefers SMS, so a real, captured, terminally-processed
+  message exists for EVERY supported channel - never just email. SMS
+  destinations use the same synthetic, non-routable convention as every
+  other seeded contact value; the `development_capture` transport
+  remains the only transport configured in this environment (see
+  `app.services.notification_transport`) - no real SMS/email provider is
+  added, and no network call of any kind is made for either channel.
+  Destination masking (`destination_masked`) is unchanged and applies
+  identically regardless of channel.
+* **Threat: persisted MED-008 evidence reports (Codex repair finding,
+  MED-008 repair cycle) leaking a credential, cookie, token, or raw
+  exception detail.** Every evidence writer (`run-smoke-test.ps1`,
+  `run-runtime-validation.ps1`, `run-backup-restore-validation.ps1`,
+  `frontend/scripts/convert-playwright-json-to-evidence.ts`) emits only
+  a fixed, safe set of fields (step/phase names, a deterministic
+  `safe_error_code` slug, counts, booleans, the git commit, a UTC
+  timestamp) - never a password value, an env file's contents, a raw
+  `Exception`/stack trace, a cookie/session token, or a full HTTP
+  response body. A FAIL report (including one from an early preflight
+  failure, e.g. a missing `SEED_OWNER_PASSWORD`) is written through the
+  exact same code path as a PASS report and atomically replaces any
+  prior report at that path - a stale PASS can never survive a
+  subsequent failing run, and a failing run can never be silently
+  dropped in favor of an old PASS.
+
 ## Logging
 
 * Logging is structured (not free-text patient data).

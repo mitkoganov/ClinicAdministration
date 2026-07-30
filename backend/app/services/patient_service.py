@@ -169,7 +169,14 @@ class PatientService:
         notes: str | None,
         duplicate_override: bool,
         override_reason: str | None,
+        commit: bool = True,
     ) -> Patient:
+        """`commit=False` (internal use only - see `app.seed`'s atomic
+        reconciliation transaction) flushes the new row without committing
+        and without emitting a SUCCESS audit event, leaving the caller's
+        own transaction boundary in full control - never used by any
+        production API route, which always keeps the default `commit=True`
+        (unchanged, per-request commit-then-audit behavior)."""
         try:
             require_role(context, PATIENT_WRITE_ROLES)
 
@@ -245,6 +252,8 @@ class PatientService:
             version=1,
         )
         created = self._repo.create(patient)
+        if not commit:
+            return created
         self._db.commit()
         if strong and duplicate_override:
             self._audit(

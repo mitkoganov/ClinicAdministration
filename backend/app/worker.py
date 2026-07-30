@@ -11,6 +11,7 @@ import time
 from types import FrameType
 
 from app.core.config import get_settings
+from app.core.worker_heartbeat import write_heartbeat
 from app.db.session import SessionLocal
 from app.services.notification_transport import CaptureNotificationTransport
 from app.services.notification_worker_service import (
@@ -44,6 +45,10 @@ def main() -> None:
     logger.info("Notification worker %s starting.", worker.worker_id)
     while not worker.shutdown_requested:
         claimed = worker.run_claim_cycle()
+        # MED-008: a bare timestamp touch proving the loop is alive and
+        # actually executing claim cycles - see app.core.worker_heartbeat
+        # and app.worker_health (the Docker healthcheck entrypoint).
+        write_heartbeat()
         if claimed == 0:
             time.sleep(DEFAULT_POLL_INTERVAL_SECONDS)
     logger.info("Notification worker %s stopped.", worker.worker_id)

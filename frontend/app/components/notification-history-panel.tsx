@@ -139,11 +139,11 @@ export function NotificationHistoryPanel({
           </thead>
           <tbody>
             {messages.map((message) => (
-              <tr key={message.id}>
+              <tr key={message.id} data-testid="notification-history-row" data-message-id={message.id} data-event-type={message.event_type}>
                 <td>{message.channel}</td>
                 <td>{message.event_type}</td>
                 <td>{message.destination_masked}</td>
-                <td>{message.status}</td>
+                <td data-testid="notification-status">{message.status}</td>
                 <td>{message.queued_at}</td>
                 {canSend ? (
                   <td style={{ display: "flex", gap: "0.25rem" }}>

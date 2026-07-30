@@ -165,7 +165,7 @@ export default function CalendarPage() {
 
       {canCreateAppointment(clinic.role) && (
         <div style={{ margin: "1rem 0" }}>
-          <button type="button" onClick={() => setShowCreateForm((v) => !v)}>
+          <button type="button" data-testid="appointment-create-button" onClick={() => setShowCreateForm((v) => !v)}>
             {showCreateForm ? "Close new appointment form" : "New appointment"}
           </button>
         </div>
@@ -586,10 +586,14 @@ function AppointmentCard({
   }
 
   return (
-    <li style={{ border: "1px solid #ccc", padding: "0.75rem", borderRadius: 4 }}>
+    <li
+      style={{ border: "1px solid #ccc", padding: "0.75rem", borderRadius: 4 }}
+      data-testid="appointment-card"
+      data-appointment-id={appointment.id}
+    >
       <div style={{ display: "flex", justifyContent: "space-between" }}>
         <strong>{formatTimeRange(appointment.starts_at, appointment.ends_at, timezone)}</strong>
-        <span>{appointment.status}</span>
+        <span data-testid="appointment-status">{appointment.status}</span>
       </div>
       <div>Provider: {appointment.provider_user_id}</div>
       <div>Room: {roomName}</div>
@@ -612,7 +616,7 @@ function AppointmentCard({
 
       <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.5rem", flexWrap: "wrap" }}>
         {canConfirm(policyCtx) && (
-          <button type="button" disabled={pending} onClick={() => runAction(() => confirmAppointment(appointment.id, appointment.version))}>
+          <button type="button" data-testid="appointment-confirm" disabled={pending} onClick={() => runAction(() => confirmAppointment(appointment.id, appointment.version))}>
             Confirm
           </button>
         )}
@@ -627,12 +631,12 @@ function AppointmentCard({
           </button>
         )}
         {canRescheduleAppointment(policyCtx) && (
-          <button type="button" disabled={pending} onClick={() => setShowReschedule((v) => !v)}>
+          <button type="button" data-testid="appointment-reschedule" disabled={pending} onClick={() => setShowReschedule((v) => !v)}>
             {showReschedule ? "Close reschedule" : "Reschedule"}
           </button>
         )}
         {canCancel(policyCtx) && appointment.status !== "cancelled" && (
-          <button type="button" disabled={pending} onClick={handleCancel}>
+          <button type="button" data-testid="appointment-cancel" disabled={pending} onClick={handleCancel}>
             Cancel
           </button>
         )}
@@ -750,7 +754,14 @@ function RescheduleForm({
       {slots !== null && slots.length > 0 && (
         <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginTop: "0.5rem" }}>
           {slots.map((slot) => (
-            <button key={slot.starts_at} type="button" disabled={submitting} onClick={() => submitReschedule(slot.starts_at)}>
+            <button
+              key={slot.starts_at}
+              type="button"
+              data-testid="appointment-slot"
+              data-slot-starts-at={slot.starts_at}
+              disabled={submitting}
+              onClick={() => submitReschedule(slot.starts_at)}
+            >
               {formatTimeRange(slot.starts_at, slot.ends_at, timezone)}
             </button>
           ))}
@@ -903,11 +914,11 @@ function CreateAppointmentForm({
       <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.5rem" }}>
         <label>
           Provider (user id){" "}
-          <input value={providerUserId} onChange={(e) => setProviderUserId(e.target.value)} style={{ padding: "0.25rem", minWidth: 260 }} />
+          <input data-testid="appointment-provider-select" value={providerUserId} onChange={(e) => setProviderUserId(e.target.value)} style={{ padding: "0.25rem", minWidth: 260 }} />
         </label>
         <label>
           Service type{" "}
-          <select value={serviceTypeId} onChange={(e) => setServiceTypeId(e.target.value)}>
+          <select data-testid="appointment-service-select" value={serviceTypeId} onChange={(e) => setServiceTypeId(e.target.value)}>
             {serviceTypes.map((s) => (
               <option key={s.id} value={s.id}>
                 {s.name} ({s.default_duration_minutes} min)
@@ -917,7 +928,7 @@ function CreateAppointmentForm({
         </label>
         <label>
           Room{" "}
-          <select value={roomId} onChange={(e) => setRoomId(e.target.value)}>
+          <select data-testid="appointment-room-select" value={roomId} onChange={(e) => setRoomId(e.target.value)}>
             <option value="">None</option>
             {rooms.map((r) => (
               <option key={r.id} value={r.id}>
@@ -946,6 +957,8 @@ function CreateAppointmentForm({
             <button
               key={slot.starts_at}
               type="button"
+              data-testid="appointment-slot"
+              data-slot-starts-at={slot.starts_at}
               onClick={() => setSelectedSlot(slot)}
               style={{ fontWeight: selectedSlot?.starts_at === slot.starts_at ? "bold" : "normal" }}
             >
@@ -982,7 +995,7 @@ function CreateAppointmentForm({
         </div>
       )}
 
-      <button type="submit" disabled={submitting}>
+      <button type="submit" data-testid="appointment-submit" disabled={submitting}>
         {submitting ? "Creating…" : "Create appointment"}
       </button>
       {error && <p role="alert">{error}</p>}
@@ -1057,6 +1070,7 @@ function PatientPicker({
   return (
     <div style={{ marginBottom: "0.5rem" }}>
       <input
+        data-testid="appointment-patient-select"
         value={query}
         onChange={(e) => setQuery(e.target.value)}
         placeholder="Search patient registry (name, phone, patient number)…"
@@ -1067,7 +1081,7 @@ function PatientPicker({
         <ul style={{ listStyle: "none", padding: 0, margin: "0.25rem 0" }}>
           {results.map((r) => (
             <li key={r.id}>
-              <button type="button" onClick={() => onSelect(r)} style={{ textAlign: "left" }}>
+              <button type="button" data-testid="appointment-patient-result" onClick={() => onSelect(r)} style={{ textAlign: "left" }}>
                 {r.display_name} ({r.patient_number})
                 {r.phone_display ? ` · ${r.phone_display}` : ""}
               </button>
