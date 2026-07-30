@@ -185,6 +185,28 @@ function Get-Med008PlaywrightEvidenceFailures {
 
     $failures = [System.Collections.Generic.List[string]]::new()
 
+    # MED-008 repair cycle (Codex finding): a crashed/killed Playwright
+    # invocation could otherwise leave a STALE prior-run JSON for the
+    # converter to (mis)trust - never rely on the converter's own
+    # overall_result alone to catch this; independently require every
+    # one of these provenance/freshness signals here too.
+    if (-not $ReportFields.ContainsKey("run_id") -or [string]::IsNullOrWhiteSpace($ReportFields["run_id"])) {
+        $failures.Add("$RelReportPath is missing a non-empty 'run_id' - cannot verify this evidence came from a specific, identifiable Playwright invocation.")
+    }
+    if (-not $ReportFields.ContainsKey("json_freshness_result") -or $ReportFields["json_freshness_result"] -ne "PASS") {
+        $failures.Add("$RelReportPath has json_freshness_result = '$($ReportFields['json_freshness_result'])', not PASS - the underlying Playwright JSON may be missing, empty, or stale from a prior run.")
+    }
+    if (-not $ReportFields.ContainsKey("json_parse_result") -or $ReportFields["json_parse_result"] -ne "PASS") {
+        $failures.Add("$RelReportPath has json_parse_result = '$($ReportFields['json_parse_result'])', not PASS - the underlying Playwright JSON could not be parsed.")
+    }
+    if (-not $ReportFields.ContainsKey("playwright_exit_code") -or $ReportFields["playwright_exit_code"] -ne "0") {
+        $failures.Add("$RelReportPath has playwright_exit_code = '$($ReportFields['playwright_exit_code'])', not 0 - the Playwright process itself did not exit cleanly.")
+    }
+    $interruptedValue = 0
+    if (-not $ReportFields.ContainsKey("tests_interrupted") -or -not [int]::TryParse($ReportFields["tests_interrupted"], [ref]$interruptedValue) -or $interruptedValue -ne 0) {
+        $failures.Add("$RelReportPath has tests_interrupted = '$($ReportFields['tests_interrupted'])', not 0 - an interrupted/aborted test can never certify MED-008 acceptance.")
+    }
+
     foreach ($counterField in @("required_fields_not_run", "required_fields_failed")) {
         if (-not $ReportFields.ContainsKey($counterField)) {
             $failures.Add("$RelReportPath is missing the '$counterField' field - cannot independently verify Playwright evidence completeness.")
@@ -2240,6 +2262,11 @@ task_id: MED-008
         $freshPlaywrightLines.Add("evidence_type: playwright")
         $freshPlaywrightLines.Add("git_commit: $freshTargetCommit")
         $freshPlaywrightLines.Add("task_id: MED-008")
+        $freshPlaywrightLines.Add("run_id: scenario27-run-id")
+        $freshPlaywrightLines.Add("json_freshness_result: PASS")
+        $freshPlaywrightLines.Add("json_parse_result: PASS")
+        $freshPlaywrightLines.Add("playwright_exit_code: 0")
+        $freshPlaywrightLines.Add("tests_interrupted: 0")
         foreach ($reqField in $Med008RequiredPlaywrightFields) { $freshPlaywrightLines.Add("${reqField}: PASS") }
         $freshPlaywrightLines.Add("required_fields_total: $($Med008RequiredPlaywrightFields.Count)")
         $freshPlaywrightLines.Add("required_fields_passed: $($Med008RequiredPlaywrightFields.Count)")
@@ -2656,7 +2683,12 @@ Some task
         # exercise it directly without needing real report files.
         # ---------------------------------------------------------------
         function New-AllPassPlaywrightFields {
-            $f = @{ overall_result = "PASS"; required_fields_not_run = "0"; required_fields_failed = "0"; missing_required_fields = ""; failed_required_fields = "" }
+            $f = @{
+                overall_result = "PASS"; required_fields_not_run = "0"; required_fields_failed = "0"
+                missing_required_fields = ""; failed_required_fields = ""
+                run_id = "scenario-run-id"; json_freshness_result = "PASS"; json_parse_result = "PASS"
+                playwright_exit_code = "0"; tests_interrupted = "0"
+            }
             foreach ($req in $Med008RequiredPlaywrightFields) { $f[$req] = "PASS" }
             return $f
         }
@@ -2693,6 +2725,56 @@ Some task
         & git -C $tempRepo checkout -q main *>$null
         $med009Packet55 = Build-ReviewPacket -RepoRoot $tempRepo -ProtectedBranches @("main") -TaskSpecificEvidenceGateEnabled $false
         if ($null -eq $med009Packet55) { $failures.Add("Scenario 55: a generic (non-MED-008) packet build unexpectedly failed/returned null.") }
+
+        # ---------------------------------------------------------------
+        # 56-61: stale/interrupted Playwright evidence defense-in-depth
+        # (Codex repair finding: a crashed/killed Playwright invocation
+        # could leave a stale prior-run JSON, or an interrupted test could
+        # slip past required-field gating alone - overall_result must
+        # never be trusted in isolation for either).
+        # ---------------------------------------------------------------
+
+        # 56: overall PASS but tests_interrupted=1 -> gate FAIL.
+        $f56 = New-AllPassPlaywrightFields
+        $f56["tests_interrupted"] = "1"
+        $failures56 = Get-Med008PlaywrightEvidenceFailures -ReportFields $f56 -RelReportPath "reports/.../playwright-validation.md"
+        if ($failures56.Count -eq 0) { $failures.Add("Scenario 56: tests_interrupted=1 with overall_result=PASS was not flagged by the defense-in-depth check.") }
+
+        # 57: json_freshness_result=FAIL -> gate FAIL, even with every
+        # other field otherwise PASS (a stale JSON must never be trusted).
+        $f57 = New-AllPassPlaywrightFields
+        $f57["json_freshness_result"] = "FAIL"
+        $failures57 = Get-Med008PlaywrightEvidenceFailures -ReportFields $f57 -RelReportPath "reports/.../playwright-validation.md"
+        if ($failures57.Count -eq 0) { $failures.Add("Scenario 57: json_freshness_result=FAIL was not flagged by the defense-in-depth check.") }
+
+        # 58: json_parse_result=FAIL -> gate FAIL.
+        $f58 = New-AllPassPlaywrightFields
+        $f58["json_parse_result"] = "FAIL"
+        $failures58 = Get-Med008PlaywrightEvidenceFailures -ReportFields $f58 -RelReportPath "reports/.../playwright-validation.md"
+        if ($failures58.Count -eq 0) { $failures.Add("Scenario 58: json_parse_result=FAIL was not flagged by the defense-in-depth check.") }
+
+        # 59: run_id missing/empty -> gate FAIL (cannot verify the
+        # evidence came from a specific, identifiable invocation).
+        $f59 = New-AllPassPlaywrightFields
+        $f59["run_id"] = ""
+        $failures59 = Get-Med008PlaywrightEvidenceFailures -ReportFields $f59 -RelReportPath "reports/.../playwright-validation.md"
+        if ($failures59.Count -eq 0) { $failures.Add("Scenario 59: an empty run_id was not flagged by the defense-in-depth check.") }
+
+        # 60: fresh, full-suite, all-PASS evidence (with every new
+        # freshness/provenance field also PASS) -> gate PASS (zero
+        # failures) - the new checks must never false-positive on a
+        # genuinely clean run.
+        $f60 = New-AllPassPlaywrightFields
+        $failures60 = Get-Med008PlaywrightEvidenceFailures -ReportFields $f60 -RelReportPath "reports/.../playwright-validation.md"
+        if ($failures60.Count -ne 0) { $failures.Add("Scenario 60: a genuinely fresh, complete, all-PASS Playwright evidence report was incorrectly flagged: $($failures60 -join '; ')") }
+
+        # 61: a MED-009 (generic, non-MED-008) review path must remain
+        # entirely unaffected by these new freshness/provenance checks -
+        # same assertion as Scenario 55, confirming the task-specific gate
+        # (not this function) is what scopes MED-008-only evidence
+        # requirements, and this cycle's additions did not change that.
+        $med009Packet61 = Build-ReviewPacket -RepoRoot $tempRepo -ProtectedBranches @("main") -TaskSpecificEvidenceGateEnabled $false
+        if ($null -eq $med009Packet61) { $failures.Add("Scenario 61: a generic (non-MED-008) packet build unexpectedly failed/returned null after the freshness/provenance defense-in-depth additions.") }
     } finally {
         Remove-Item -Recurse -Force $tempRepo -ErrorAction SilentlyContinue
     }
@@ -2703,7 +2785,7 @@ Some task
         exit 1
     }
 
-    Write-Host "Diff-collection validation PASSED (55 scenarios, disposable repo at $tempRepo, now removed)."
+    Write-Host "Diff-collection validation PASSED (61 scenarios, disposable repo at $tempRepo, now removed)."
     exit 0
 }
 

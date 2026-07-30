@@ -14,6 +14,8 @@ import {
   collectSpecs,
   combineOutcomes,
   computeEvidence,
+  derivePhaseAndSafeErrorCode,
+  evaluateJsonFreshness,
   findOutcome,
   findSpec,
   normalizePlaywrightResultStatus,
@@ -451,7 +453,6 @@ function testFilteredSingleTestRunYieldsOverallFail(): void {
   assertTruthy(evidence.missingRequiredFields.length >= REQUIRED_FIELDS.length - 1, "every other required field must be reported missing");
 }
 
-
 // --- MED-008 repair cycle (Codex finding): fail-closed terminal-status
 // classification - `interrupted` (and any other non-`passed`/`skipped`
 // status) must never fall through to a PASS-shaped default.
@@ -526,6 +527,95 @@ function testInterruptedRequiredFieldFailsOverallEvidence(): void {
   assertTruthy(evidence.failedRequiredFields.includes("manager_flow"), "manager_flow must be listed in failed_required_fields");
 }
 
+// Review scenario 56: an `interrupted` result OUTSIDE the required-field
+// set is never counted by Playwright's own `stats.unexpected` (it only
+// counts `failed`/`timedOut`) - every required field can still resolve
+// PASS/NOT_RUN cleanly while an interrupted test elsewhere in the suite
+// silently drops. `tests_interrupted` is an independent, whole-suite
+// scan that must catch this and force overall_result FAIL regardless of
+// the required-field gate.
+function testUnrelatedInterruptedTestOutsideRequiredFieldsFailsOverall(): void {
+  const specs = [...fullSuiteSpecs(), makeSpec("e2e/some-other.spec.ts", "an unrelated diagnostic check", "interrupted")];
+  const evidence = computeEvidence(reportFromSpecs(specs));
+  assertEqual(evidence.requiredFieldsFailed, 0, "no required field itself is affected by the unrelated interrupted test");
+  assertEqual(evidence.requiredFieldsNotRun, 0, "no required field is left NOT_RUN either");
+  assertEqual(evidence.testsInterrupted, 1, "tests_interrupted must count the interrupted result even outside the required-field set");
+  assertEqual(evidence.overallResult, "FAIL", "an interrupted result anywhere in the suite must fail overall_result, even with every required field otherwise PASS");
+}
+
+function testNoInterruptedTestsYieldsZeroCount(): void {
+  const evidence = computeEvidence(reportFromSpecs(fullSuiteSpecs()));
+  assertEqual(evidence.testsInterrupted, 0, "a clean full-suite run must report tests_interrupted: 0");
+}
+
+// --- MED-008 repair cycle (Codex finding): stale/missing Playwright
+// JSON prevention - evaluateJsonFreshness must never trust a missing,
+// empty, or older-than-this-run JSON file.
+
+function testJsonFreshnessMissingFileIsFail(): void {
+  const result = evaluateJsonFreshness({ exists: false, sizeBytes: 0, modifiedAtMs: null, startedAtMs: null });
+  assertEqual(result.result, "FAIL", "a missing JSON file must fail freshness validation");
+  assertEqual(result.reason, "playwright_results_missing", "the reason must identify the missing file");
+}
+function testJsonFreshnessZeroByteFileIsFail(): void {
+  const result = evaluateJsonFreshness({ exists: true, sizeBytes: 0, modifiedAtMs: 1000, startedAtMs: 500 });
+  assertEqual(result.result, "FAIL", "a zero-byte JSON file must fail freshness validation");
+  assertEqual(result.reason, "playwright_results_empty", "the reason must identify the empty file");
+}
+function testJsonFreshnessStaleFileIsFail(): void {
+  // Modified well BEFORE this run started - a leftover from a prior run.
+  const result = evaluateJsonFreshness({ exists: true, sizeBytes: 100, modifiedAtMs: 1_000, startedAtMs: 100_000 });
+  assertEqual(result.result, "FAIL", "a JSON file older than this run's start time must fail freshness validation");
+  assertEqual(result.reason, "playwright_results_stale", "the reason must identify the stale file");
+}
+function testJsonFreshnessFreshFileIsPass(): void {
+  const result = evaluateJsonFreshness({ exists: true, sizeBytes: 100, modifiedAtMs: 100_500, startedAtMs: 100_000 });
+  assertEqual(result.result, "PASS", "a JSON file modified after this run started must pass freshness validation");
+}
+function testJsonFreshnessWithinClockSkewToleranceIsPass(): void {
+  // Modified 2s "before" the recorded start time - within the tolerance
+  // for filesystem/clock skew, not treated as stale.
+  const result = evaluateJsonFreshness({ exists: true, sizeBytes: 100, modifiedAtMs: 98_500, startedAtMs: 100_000 });
+  assertEqual(result.result, "PASS", "a small clock-skew difference must not be treated as stale");
+}
+function testJsonFreshnessWithoutStartedAtSkipsStalenessCheck(): void {
+  const result = evaluateJsonFreshness({ exists: true, sizeBytes: 100, modifiedAtMs: 1, startedAtMs: null });
+  assertEqual(result.result, "PASS", "a caller that never supplied a start time must not trigger a staleness failure by itself");
+}
+
+// --- MED-008 repair cycle (Codex finding): phase/safe_error_code must
+// name the exact stage/reason a run never got past, matching the
+// established run-smoke-test.ps1 evidence convention.
+
+function testDerivePhaseMissingJsonYieldsPlaywrightResultMissing(): void {
+  const { phase, safeErrorCode } = derivePhaseAndSafeErrorCode("FAIL", "playwright_results_missing", false, null);
+  assertEqual(phase, "playwright_execution", "a missing JSON file must report the playwright_execution phase");
+  assertEqual(safeErrorCode, "PLAYWRIGHT_RESULT_MISSING", "a missing JSON file must report PLAYWRIGHT_RESULT_MISSING");
+}
+function testDerivePhaseEmptyJsonYieldsPlaywrightResultEmpty(): void {
+  const { safeErrorCode } = derivePhaseAndSafeErrorCode("FAIL", "playwright_results_empty", false, null);
+  assertEqual(safeErrorCode, "PLAYWRIGHT_RESULT_EMPTY", "an empty JSON file must report PLAYWRIGHT_RESULT_EMPTY");
+}
+function testDerivePhaseStaleJsonYieldsPlaywrightResultStale(): void {
+  const { safeErrorCode } = derivePhaseAndSafeErrorCode("FAIL", "playwright_results_stale", false, null);
+  assertEqual(safeErrorCode, "PLAYWRIGHT_RESULT_STALE", "a stale JSON file must report PLAYWRIGHT_RESULT_STALE");
+}
+function testDerivePhaseUnparseableJsonYieldsPlaywrightResultUnparseable(): void {
+  const { phase, safeErrorCode } = derivePhaseAndSafeErrorCode("PASS", null, true, null);
+  assertEqual(phase, "playwright_execution", "an unparseable JSON file must report the playwright_execution phase");
+  assertEqual(safeErrorCode, "PLAYWRIGHT_RESULT_UNPARSEABLE", "an unparseable JSON file must report PLAYWRIGHT_RESULT_UNPARSEABLE");
+}
+function testDerivePhaseInvalidEvidenceYieldsPlaywrightResultInvalid(): void {
+  const { phase, safeErrorCode } = derivePhaseAndSafeErrorCode("PASS", null, false, "invalid stats block");
+  assertEqual(phase, "playwright_execution", "an invalid parsed report must report the playwright_execution phase");
+  assertEqual(safeErrorCode, "PLAYWRIGHT_RESULT_INVALID", "an invalid parsed report must report PLAYWRIGHT_RESULT_INVALID");
+}
+function testDerivePhaseCleanRunYieldsEvidenceEvaluationNone(): void {
+  const { phase, safeErrorCode } = derivePhaseAndSafeErrorCode("PASS", null, false, null);
+  assertEqual(phase, "evidence_evaluation", "a genuinely fresh, parseable, structurally valid report must report the evidence_evaluation phase");
+  assertEqual(safeErrorCode, "none", "a genuinely fresh, parseable, structurally valid report must report safe_error_code none");
+}
+
 const checks: Array<() => void> = [
   testSpecOutcomePassed,
   testSpecOutcomeFailed,
@@ -579,6 +669,20 @@ const checks: Array<() => void> = [
   testSpecOutcomeInterruptedPlusSkippedIsFail,
   testFindOutcomeInterruptedRequiredFieldYieldsFail,
   testInterruptedRequiredFieldFailsOverallEvidence,
+  testUnrelatedInterruptedTestOutsideRequiredFieldsFailsOverall,
+  testNoInterruptedTestsYieldsZeroCount,
+  testJsonFreshnessMissingFileIsFail,
+  testJsonFreshnessZeroByteFileIsFail,
+  testJsonFreshnessStaleFileIsFail,
+  testJsonFreshnessFreshFileIsPass,
+  testJsonFreshnessWithinClockSkewToleranceIsPass,
+  testJsonFreshnessWithoutStartedAtSkipsStalenessCheck,
+  testDerivePhaseMissingJsonYieldsPlaywrightResultMissing,
+  testDerivePhaseEmptyJsonYieldsPlaywrightResultEmpty,
+  testDerivePhaseStaleJsonYieldsPlaywrightResultStale,
+  testDerivePhaseUnparseableJsonYieldsPlaywrightResultUnparseable,
+  testDerivePhaseInvalidEvidenceYieldsPlaywrightResultInvalid,
+  testDerivePhaseCleanRunYieldsEvidenceEvaluationNone,
 ];
 
 let failures = 0;

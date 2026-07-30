@@ -103,6 +103,35 @@ will correctly report the scenarios it didn't run as `NOT_RUN`, which
 fails the whole report by design. Run `npm run e2e:evidence` with no
 `-g` filter for evidence that can actually certify acceptance.
 
+**`playwright-validation.md` reports `phase: playwright_execution`**
+(MED-008 repair cycle, Codex finding) — the run never got as far as
+evaluating test results at all; check `safe_error_code`:
+`PLAYWRIGHT_RESULT_MISSING` means Playwright never produced a fresh
+`test-results/playwright-results.json` at all (the process likely
+crashed or was killed before writing it — check the console output
+`npm run e2e:evidence` printed for the actual Playwright error);
+`PLAYWRIGHT_RESULT_EMPTY` means the file exists but is zero bytes (an
+interrupted write); `PLAYWRIGHT_RESULT_STALE` means a JSON file exists
+but is older than this run's own recorded start time — this should
+never happen under normal use (the wrapper deletes any prior JSON
+before invoking Playwright), so treat it as a genuine tooling bug if
+seen; `PLAYWRIGHT_RESULT_UNPARSEABLE`/`PLAYWRIGHT_RESULT_INVALID` mean a
+JSON file was found but was not valid/well-formed. In every case, rerun
+`npm run e2e:evidence` — a corrected rerun produces a brand new `run_id`
+and always fully replaces the prior report, whether that prior report
+was a stale FAIL or (in principle) a stale PASS.
+
+**`playwright-validation.md` reports `overall_result: FAIL` with
+`tests_interrupted` greater than zero, even though every required field
+above it says `PASS`** (MED-008 repair cycle, Codex finding) — an
+`interrupted` Playwright result (e.g. the run was cancelled mid-suite)
+is never counted by Playwright's own pass/fail stats, so it can hide
+outside the mandatory field list; `tests_interrupted` is an independent,
+whole-suite scan that always forces `overall_result: FAIL` when it is
+non-zero, regardless of the required fields. Rerun the complete suite
+(`npm run e2e:evidence`, no `-g` filter, without cancelling it) for
+evidence that can certify acceptance.
+
 **Seed reports `reconciled` instead of `already_seeded`** — not a
 failure. It means at least one managed entity (a tenant, account,
 membership, room, service type, schedule, reminder rule, patient, or

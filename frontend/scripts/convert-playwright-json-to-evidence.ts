@@ -24,16 +24,26 @@
 // required field is exactly PASS (never NOT_RUN, never FAIL), in
 // addition to the raw test-count check.
 //
-// MED-008 repair cycle (Codex finding, yet later cycle): `specOutcome`
-// only treated `failed`/`timedOut` as failures - a Playwright result
-// status of `interrupted` (or any other non-`passed`, non-`skipped`
-// value, including a missing/malformed status) fell through to a
-// PASS-shaped default. See `normalizePlaywrightResultStatus` below:
-// FAIL is now the fail-closed default for anything that is not exactly
-// `passed` or `skipped` - there is no default-PASS branch anywhere in
-// this file.
+// MED-008 repair cycle (Codex finding, yet later cycle): two further
+// gaps closed here -
+//   1. `specOutcome` only treated `failed`/`timedOut` as failures - a
+//      Playwright result status of `interrupted` (or any other non-
+//      `passed`, non-`skipped` value, including a missing/malformed
+//      status) fell through to a PASS-shaped default. See
+//      `normalizePlaywrightResultStatus` below: FAIL is now the
+//      fail-closed default for anything that is not exactly `passed` or
+//      `skipped` - there is no default-PASS branch anywhere in this
+//      file;
+//   2. the wrapper (run-e2e-with-evidence.ts) could hand this converter
+//      a STALE `test-results/playwright-results.json` left over from a
+//      previous run if the current Playwright invocation crashed before
+//      writing a fresh one. See `evaluateJsonFreshness` below - the
+//      wrapper now passes `--run-id`/`--started-at`/`--exit-code`, and
+//      this converter independently verifies the JSON file's own mtime
+//      is not older than the current run's start time (with a small
+//      clock-skew tolerance) before trusting its contents at all.
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -219,6 +229,7 @@ export interface EvidenceComputation {
   testsPassed: number;
   testsFailed: number;
   testsSkipped: number;
+  testsInterrupted: number;
   fields: Record<string, string>;
   requiredFieldsTotal: number;
   requiredFieldsPassed: number;
@@ -245,6 +256,7 @@ export function computeEvidence(report: PlaywrightJsonReport | null, parseError:
   let testsPassed = 0;
   let testsFailed = 0;
   let testsSkipped = 0;
+  let testsInterrupted = 0;
   let effectiveParseError = parseError;
 
   if (report && !parseError) {
@@ -265,6 +277,20 @@ export function computeEvidence(report: PlaywrightJsonReport | null, parseError:
       testsTotal = testsPassed + testsFailed + testsSkipped + stats.flaky;
 
       const specs = collectSpecs(report.suites ?? []);
+
+      // MED-008 repair cycle (Codex finding, review scenario 56): an
+      // `interrupted` result on a spec OUTSIDE the required-field set
+      // (or on more than one attempt of a required spec) is never
+      // counted by Playwright's own `stats.unexpected` (it only counts
+      // `failed`/`timedOut`), so relying on required-field gating and
+      // raw testsFailed alone leaves a gap - scan every raw result
+      // across the whole suite independently and force overall_result
+      // FAIL whenever any is `interrupted`, regardless of which spec it
+      // belongs to.
+      testsInterrupted = specs
+        .flatMap((s) => s.tests.flatMap((t) => t.results))
+        .filter((r) => r.status === "interrupted").length;
+
       fields.owner_flow = findOutcome(specs, "owner-core-flow", "OWNER can log in");
       fields.manager_flow = findOutcome(specs, "role-restrictions", "MANAGER can perform");
       fields.operator_flow = findOutcome(specs, "role-restrictions", "OPERATOR cannot edit");
@@ -303,6 +329,7 @@ export function computeEvidence(report: PlaywrightJsonReport | null, parseError:
     totalsConsistent &&
     testsTotal > 0 &&
     testsFailed === 0 &&
+    testsInterrupted === 0 &&
     requiredFieldsFailed === 0 &&
     requiredFieldsNotRun === 0
       ? "PASS"
@@ -313,6 +340,7 @@ export function computeEvidence(report: PlaywrightJsonReport | null, parseError:
     testsPassed,
     testsFailed,
     testsSkipped,
+    testsInterrupted,
     fields,
     requiredFieldsTotal: REQUIRED_FIELDS.length,
     requiredFieldsPassed,
@@ -325,11 +353,99 @@ export function computeEvidence(report: PlaywrightJsonReport | null, parseError:
   };
 }
 
+// MED-008 repair cycle (Codex finding): stale-JSON prevention. The
+// wrapper (run-e2e-with-evidence.ts) deletes any prior JSON before
+// starting Playwright and passes this run's own start time - this
+// converter independently re-verifies the file it is about to trust
+// was genuinely produced by THIS run, never a leftover from a crashed
+// prior one. `--started-at` is optional (never fails closed by ITSELF
+// when absent - a caller that does not supply it simply skips the
+// staleness check, e.g. any direct/manual invocation) but a MISSING or
+// EMPTY json file always fails regardless.
+const JSON_FRESHNESS_CLOCK_SKEW_TOLERANCE_MS = 5000;
+
+export interface JsonFreshnessInput {
+  exists: boolean;
+  sizeBytes: number;
+  modifiedAtMs: number | null;
+  startedAtMs: number | null;
+}
+
+export interface JsonFreshnessResult {
+  result: "PASS" | "FAIL";
+  reason: string | null;
+}
+
+export function evaluateJsonFreshness(input: JsonFreshnessInput): JsonFreshnessResult {
+  if (!input.exists) return { result: "FAIL", reason: "playwright_results_missing" };
+  if (input.sizeBytes <= 0) return { result: "FAIL", reason: "playwright_results_empty" };
+  if (input.startedAtMs !== null && input.modifiedAtMs !== null) {
+    if (input.modifiedAtMs < input.startedAtMs - JSON_FRESHNESS_CLOCK_SKEW_TOLERANCE_MS) {
+      return { result: "FAIL", reason: "playwright_results_stale" };
+    }
+  }
+  return { result: "PASS", reason: null };
+}
+
+// MED-008 repair cycle (Codex finding): phase/safe_error_code mirror the
+// established convention already used by run-smoke-test.ps1's own
+// evidence reports - "phase" names WHICH stage the run never got past
+// (never a raw error message), "safe_error_code" is a short,
+// credential-free machine-readable diagnosis a reviewer/tool can act on
+// without reading log output. Pure function so the mapping is directly
+// testable against every freshness/parse failure combination.
+export function derivePhaseAndSafeErrorCode(
+  freshnessResult: "PASS" | "FAIL",
+  freshnessReason: string | null,
+  jsonParseFailed: boolean,
+  evidenceParseError: string | null,
+): { phase: string; safeErrorCode: string } {
+  if (freshnessResult !== "PASS") {
+    const safeErrorCode =
+      freshnessReason === "playwright_results_missing"
+        ? "PLAYWRIGHT_RESULT_MISSING"
+        : freshnessReason === "playwright_results_empty"
+          ? "PLAYWRIGHT_RESULT_EMPTY"
+          : "PLAYWRIGHT_RESULT_STALE";
+    return { phase: "playwright_execution", safeErrorCode };
+  }
+  if (jsonParseFailed) {
+    return { phase: "playwright_execution", safeErrorCode: "PLAYWRIGHT_RESULT_UNPARSEABLE" };
+  }
+  if (evidenceParseError) {
+    return { phase: "playwright_execution", safeErrorCode: "PLAYWRIGHT_RESULT_INVALID" };
+  }
+  return { phase: "evidence_evaluation", safeErrorCode: "none" };
+}
+
+interface CliArgs {
+  jsonPath: string;
+  reportPath: string;
+  runId: string | null;
+  startedAtIso: string | null;
+  exitCode: string | null;
+}
+
+function parseCliArgs(argv: string[]): CliArgs {
+  const positional: string[] = [];
+  let runId: string | null = null;
+  let startedAtIso: string | null = null;
+  let exitCode: string | null = null;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--run-id") { runId = argv[++i] ?? null; }
+    else if (arg === "--started-at") { startedAtIso = argv[++i] ?? null; }
+    else if (arg === "--exit-code") { exitCode = argv[++i] ?? null; }
+    else positional.push(arg);
+  }
+  return { jsonPath: positional[0], reportPath: positional[1], runId, startedAtIso, exitCode };
+}
+
 function main(): void {
-  const [, , jsonPath, reportPath] = process.argv;
-  if (!jsonPath || !reportPath) {
+  const args = parseCliArgs(process.argv.slice(2));
+  if (!args.jsonPath || !args.reportPath) {
     console.error(
-      "Usage: node scripts/convert-playwright-json-to-evidence.ts <json-path> <report-path>",
+      "Usage: node scripts/convert-playwright-json-to-evidence.ts <json-path> <report-path> [--run-id ID] [--started-at ISO] [--exit-code N]",
     );
     process.exit(1);
   }
@@ -339,20 +455,65 @@ function main(): void {
     .trim();
   const completedAtUtc = new Date().toISOString().replace(/\.\d+Z$/, "Z");
   const baseUrl = process.env.PLAYWRIGHT_BASE_URL ?? "http://localhost:3000";
+  const startedAtMs = args.startedAtIso ? Date.parse(args.startedAtIso) : null;
+
+  let exists = false;
+  let sizeBytes = 0;
+  let modifiedAtMs: number | null = null;
+  if (existsSync(args.jsonPath)) {
+    exists = true;
+    const stat = statSync(args.jsonPath);
+    sizeBytes = stat.size;
+    modifiedAtMs = stat.mtimeMs;
+  }
+  const freshness = evaluateJsonFreshness({
+    exists,
+    sizeBytes,
+    modifiedAtMs,
+    startedAtMs: startedAtMs !== null && !Number.isNaN(startedAtMs) ? startedAtMs : null,
+  });
 
   let report: PlaywrightJsonReport | null = null;
   let parseError: string | null = null;
-  if (existsSync(jsonPath)) {
+  let parseResult: "PASS" | "FAIL" | "NOT_ATTEMPTED" = "NOT_ATTEMPTED";
+  let jsonParseFailed = false;
+  if (freshness.result !== "PASS") {
+    // Never even attempt to parse/trust a missing/empty/stale file -
+    // this is the exact gap that let a crashed run reuse an old PASS.
+    parseError = `Playwright JSON report at ${args.jsonPath} failed freshness validation: ${freshness.reason}.`;
+  } else if (existsSync(args.jsonPath)) {
     try {
-      report = JSON.parse(readFileSync(jsonPath, "utf8")) as PlaywrightJsonReport;
+      report = JSON.parse(readFileSync(args.jsonPath, "utf8")) as PlaywrightJsonReport;
+      parseResult = "PASS";
     } catch (err) {
+      parseResult = "FAIL";
+      jsonParseFailed = true;
       // Never leak raw JSON/file content into the evidence report -
       // only a short, generic diagnosis.
-      parseError = `Playwright JSON report at ${jsonPath} could not be parsed: ${err instanceof Error ? err.name : "unknown error"}.`;
+      parseError = `Playwright JSON report at ${args.jsonPath} could not be parsed: ${err instanceof Error ? err.name : "unknown error"}.`;
     }
   }
 
   const evidence = computeEvidence(report, parseError);
+  const { phase, safeErrorCode } = derivePhaseAndSafeErrorCode(
+    freshness.result,
+    freshness.reason,
+    jsonParseFailed,
+    evidence.parseError,
+  );
+  // Defense in depth (Codex repair finding): freshness/parse failures
+  // already forced `report` to stay null above (so computeEvidence
+  // already sees them as a parseError), but the aggregate result is
+  // ALSO gated here explicitly, so a future refactor of the branches
+  // above can never silently reintroduce a PASS on stale/unparseable
+  // input.
+  const overallResult: "PASS" | "FAIL" =
+    evidence.overallResult === "PASS" &&
+    freshness.result === "PASS" &&
+    parseResult === "PASS" &&
+    evidence.testsInterrupted === 0
+      ? "PASS"
+      : "FAIL";
 
   const lines: string[] = [];
   lines.push("# MED-008 Playwright E2E evidence");
@@ -364,9 +525,18 @@ function main(): void {
   lines.push(`git_commit: ${gitCommit}`);
   lines.push(`base_url: ${baseUrl}`);
   lines.push(`browser: chromium`);
+  lines.push(`run_id: ${args.runId ?? ""}`);
+  lines.push(`playwright_started_at_utc: ${args.startedAtIso ?? ""}`);
+  lines.push(`playwright_json_modified_at_utc: ${modifiedAtMs !== null ? new Date(modifiedAtMs).toISOString() : ""}`);
+  lines.push(`playwright_exit_code: ${args.exitCode ?? ""}`);
+  lines.push(`json_freshness_result: ${freshness.result}`);
+  lines.push(`json_parse_result: ${parseResult === "NOT_ATTEMPTED" ? "FAIL" : parseResult}`);
+  lines.push(`phase: ${phase}`);
+  lines.push(`safe_error_code: ${safeErrorCode}`);
   lines.push(`tests_total: ${evidence.testsTotal}`);
   lines.push(`tests_passed: ${evidence.testsPassed}`);
   lines.push(`tests_failed: ${evidence.testsFailed}`);
+  lines.push(`tests_interrupted: ${evidence.testsInterrupted}`);
   lines.push(`tests_skipped: ${evidence.testsSkipped}`);
   for (const field of REQUIRED_FIELDS) {
     lines.push(`${field}: ${evidence.fields[field]}`);
@@ -380,7 +550,7 @@ function main(): void {
   if (evidence.parseError) {
     lines.push(`parse_error: ${evidence.parseError}`);
   }
-  lines.push(`overall_result: ${evidence.overallResult}`);
+  lines.push(`overall_result: ${overallResult}`);
   lines.push(`completed_at_utc: ${completedAtUtc}`);
   lines.push("```");
   lines.push("");
@@ -388,18 +558,19 @@ function main(): void {
     "Derived exclusively from Playwright's own JSON reporter output (never hand-parsed " +
       "terminal text). No traces, screenshots, or raw JSON are embedded above - only " +
       "per-field PASS/FAIL/NOT_RUN outcomes and aggregate counts. overall_result is PASS " +
-      "only when every required field above is exactly PASS - a focused/partial Playwright " +
-      "run (missing required scenarios) can never produce a passing report.",
+      "only when every required field above is exactly PASS, the JSON report passed its " +
+      "own freshness/parse checks - a focused/partial run, a stale/missing JSON file, or " +
+      "an interrupted/unknown test result can never produce a passing report.",
   );
 
-  const dir = dirname(reportPath);
+  const dir = dirname(args.reportPath);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-  const tempPath = `${reportPath}.tmp-${process.pid}`;
+  const tempPath = `${args.reportPath}.tmp-${process.pid}`;
   writeFileSync(tempPath, lines.join("\n"), "utf8");
-  renameSync(tempPath, reportPath);
-  console.log(`Playwright evidence written to ${reportPath}`);
+  renameSync(tempPath, args.reportPath);
+  console.log(`Playwright evidence written to ${args.reportPath}`);
 
-  if (evidence.overallResult !== "PASS") process.exit(1);
+  if (overallResult !== "PASS") process.exit(1);
 }
 
 // Only runs when invoked directly (`node scripts/convert-playwright-json-to-evidence.ts`)

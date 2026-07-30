@@ -410,6 +410,34 @@ spec with no test entries at all); every other status - `interrupted`,
 test entry that produced zero recorded result attempts - is classified
 `FAIL`. There is no default-PASS code path anywhere in this function.
 
+**`npm run e2e:evidence` can never certify evidence from a stale prior
+run** (MED-008 repair cycle, Codex finding: a crashed/killed Playwright
+invocation used to leave `test-results/playwright-results.json`
+untouched from whatever ran before it, and the converter would then
+evidence that leftover JSON as if it belonged to the current run).
+`run-e2e-with-evidence.ts` now generates a fresh, unique `run_id` and
+records its own start time before doing anything else, **deletes any
+pre-existing JSON before invoking Playwright** (failing closed - exiting
+non-zero - if deletion itself fails), and passes `--run-id`/
+`--started-at`/`--exit-code` to the converter. The converter
+independently re-verifies the JSON it is about to trust was modified no
+earlier than this run's own start time (`json_freshness_result`) and
+parses cleanly (`json_parse_result`) before ever reading its contents -
+a focused run, a killed process, or a leftover file from an earlier
+attempt can never produce a passing report by accident.
+`playwright-validation.md`'s machine-readable block now also records
+`run_id`, `playwright_started_at_utc`, `playwright_json_modified_at_utc`,
+`playwright_exit_code`, `tests_interrupted` (a whole-suite `interrupted`-
+result count, independent of the required-field list - see
+`docs/internal-test-runbook.md` for the full failure-mode table), and
+`phase`/`safe_error_code` (matching the existing `run-smoke-test.ps1`
+evidence convention) - a missing/stale/unparseable JSON always reports
+`phase: playwright_execution` with a specific `safe_error_code`
+(`PLAYWRIGHT_RESULT_MISSING`, `PLAYWRIGHT_RESULT_EMPTY`,
+`PLAYWRIGHT_RESULT_STALE`, `PLAYWRIGHT_RESULT_UNPARSEABLE`, or
+`PLAYWRIGHT_RESULT_INVALID`), never a silent/ambiguous `overall_result:
+FAIL` with no further explanation.
+
 ## Stopping / restarting / persistence
 
 ```

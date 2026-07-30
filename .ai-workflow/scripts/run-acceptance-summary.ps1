@@ -135,6 +135,16 @@ function Get-PlaywrightEvidenceDefenseResult {
         if ($parts.Count -eq 2) { $fields[$parts[0].Trim()] = $parts[1].Trim() }
     }
     if ($fields["overall_result"] -ne "PASS") { return "FAIL" }
+    # MED-008 repair cycle (Codex finding): a crashed/killed Playwright
+    # invocation could otherwise leave a STALE prior-run JSON for the
+    # converter to (mis)trust - independently require every one of these
+    # provenance/freshness signals too, never overall_result alone.
+    if (-not $fields.ContainsKey("run_id") -or [string]::IsNullOrWhiteSpace($fields["run_id"])) { return "FAIL" }
+    if (-not $fields.ContainsKey("json_freshness_result") -or $fields["json_freshness_result"] -ne "PASS") { return "FAIL" }
+    if (-not $fields.ContainsKey("json_parse_result") -or $fields["json_parse_result"] -ne "PASS") { return "FAIL" }
+    if (-not $fields.ContainsKey("playwright_exit_code") -or $fields["playwright_exit_code"] -ne "0") { return "FAIL" }
+    $interruptedValue = 0
+    if (-not $fields.ContainsKey("tests_interrupted") -or -not [int]::TryParse($fields["tests_interrupted"], [ref]$interruptedValue) -or $interruptedValue -ne 0) { return "FAIL" }
     foreach ($counterField in @("required_fields_not_run", "required_fields_failed")) {
         if (-not $fields.ContainsKey($counterField)) { return "FAIL" }
         $counterValue = 0
