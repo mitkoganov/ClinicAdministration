@@ -12,11 +12,16 @@
 
 import {
   collectSpecs,
+  combineOutcomes,
+  computeEvidence,
   findOutcome,
   findSpec,
   ownerLifecycleStepOutcomes,
   OWNER_LIFECYCLE_STEP_FIELDS,
+  REQUIRED_FIELDS,
+  REQUIRED_FLOW_FIELDS,
   specOutcome,
+  type PlaywrightJsonReport,
   type PlaywrightSpec,
   type PlaywrightStep,
   type PlaywrightSuite,
@@ -176,6 +181,275 @@ function testFindSpecMatchesByFileAndTitleSubstring(): void {
   assertEqual(spec !== undefined, true, "findSpec must locate the owner lifecycle spec by file+title substring");
 }
 
+// --- MED-008 repair cycle (Codex finding): overall_result must be
+// mandatory-field-gated - a focused/partial Playwright run (e.g. an
+// OWNER-only or role-only filtered execution) must never produce a
+// passing evidence report, even when every test that DID run passed.
+// These fixtures model the real 10-test suite (see e2e/*.spec.ts) so a
+// regression in the required-field contract is caught without needing
+// browsers installed.
+
+function ownerLifecycleSpec(steps: PlaywrightStep[] = OWNER_LIFECYCLE_STEP_FIELDS.map((title) => ({ title }))): PlaywrightSpec {
+  return makeSpecWithSteps(
+    "e2e/owner-core-flow.spec.ts",
+    "OWNER can create, confirm, reschedule, and cancel an appointment end to end",
+    steps,
+  );
+}
+
+function fullSuiteSpecs(): PlaywrightSpec[] {
+  return [
+    makeSpec("e2e/owner-core-flow.spec.ts", "OWNER can log in, browse the patient registry, and view appointment notifications", "passed"),
+    ownerLifecycleSpec(),
+    makeSpec("e2e/role-restrictions.spec.ts", "MANAGER can perform operational administration (settings read succeeds)", "passed"),
+    makeSpec("e2e/role-restrictions.spec.ts", "OPERATOR cannot edit notification settings (write role excludes OPERATOR)", "passed"),
+    makeSpec("e2e/role-restrictions.spec.ts", "CONTENT_EDITOR has no patient PII access (backend rejects the list read)", "passed"),
+    makeSpec("e2e/role-restrictions.spec.ts", "AUDITOR cannot create a patient (read-only enforced by the backend)", "passed"),
+    makeSpec("e2e/tenant-isolation.spec.ts", "isolation tenant owner cannot read the primary tenant's patient by ID", "passed"),
+    makeSpec("e2e/tenant-isolation.spec.ts", "isolation tenant owner's own patient list never contains the primary tenant's data", "passed"),
+    makeSpec("e2e/csrf-and-session.spec.ts", "a mutating request with a missing/invalid CSRF token is rejected, never a raw 500", "passed"),
+    makeSpec("e2e/csrf-and-session.spec.ts", "an unauthenticated request is rejected with a controlled 401, never a blank/raw error", "passed"),
+  ];
+}
+
+function reportFromSpecs(specs: PlaywrightSpec[], overrides: Partial<PlaywrightJsonReport["stats"]> = {}): PlaywrightJsonReport {
+  const flat = specs.flatMap((s) => s.tests.flatMap((t) => t.results));
+  const unexpected = flat.filter((r) => r.status === "failed" || r.status === "timedOut").length;
+  const skipped = flat.filter((r) => r.status === "skipped").length;
+  const expected = flat.length - unexpected - skipped;
+  return {
+    suites: [{ specs }],
+    stats: { expected, unexpected, skipped, flaky: 0, ...overrides },
+  };
+}
+
+function assertTruthy(actual: unknown, message: string): void {
+  if (!actual) throw new Error(message);
+}
+
+// 1: all required flows PASS -> overall PASS.
+function testFullSuiteAllFieldsPassYieldsOverallPass(): void {
+  const evidence = computeEvidence(reportFromSpecs(fullSuiteSpecs()));
+  assertEqual(evidence.overallResult, "PASS", "a genuinely complete suite must yield overall PASS");
+  assertEqual(evidence.requiredFieldsNotRun, 0, "a complete suite must have zero required fields NOT_RUN");
+  assertEqual(evidence.requiredFieldsFailed, 0, "a complete suite must have zero required fields FAILED");
+  assertEqual(evidence.missingRequiredFields.length, 0, "a complete suite must have no missing required fields");
+}
+
+// 2/3: manager_flow missing/NOT_RUN -> FAIL (removing its spec covers both - a spec that never ran is indistinguishable from one that was never present).
+function testManagerFlowMissingYieldsOverallFail(): void {
+  const specs = fullSuiteSpecs().filter((s) => !s.title.includes("MANAGER can perform"));
+  const evidence = computeEvidence(reportFromSpecs(specs));
+  assertEqual(evidence.fields.manager_flow, "NOT_RUN", "manager_flow must be NOT_RUN when its spec never ran");
+  assertEqual(evidence.overallResult, "FAIL", "a missing manager_flow must fail the whole suite, never PASS");
+  assertTruthy(evidence.missingRequiredFields.includes("manager_flow"), "manager_flow must be listed in missing_required_fields");
+}
+
+// 4: operator_flow skipped -> FAIL.
+function testOperatorFlowSkippedYieldsOverallFail(): void {
+  const specs = fullSuiteSpecs().map((s) =>
+    s.title.includes("OPERATOR cannot edit") ? makeSpec(s.file, s.title, "skipped") : s,
+  );
+  const evidence = computeEvidence(reportFromSpecs(specs));
+  assertEqual(evidence.fields.operator_flow, "NOT_RUN", "a fully-skipped spec must resolve to NOT_RUN, not a fabricated PASS");
+  assertEqual(evidence.overallResult, "FAIL", "a skipped required scenario must fail the whole suite");
+}
+
+// 5: content_editor_flow missing -> FAIL.
+function testContentEditorFlowMissingYieldsOverallFail(): void {
+  const specs = fullSuiteSpecs().filter((s) => !s.title.includes("CONTENT_EDITOR"));
+  const evidence = computeEvidence(reportFromSpecs(specs));
+  assertEqual(evidence.overallResult, "FAIL", "a missing content_editor_flow must fail the whole suite");
+  assertTruthy(evidence.missingRequiredFields.includes("content_editor_flow"), "content_editor_flow must be listed as missing");
+}
+
+// 6: auditor_flow failed -> FAIL.
+function testAuditorFlowFailedYieldsOverallFail(): void {
+  const specs = fullSuiteSpecs().map((s) =>
+    s.title.includes("AUDITOR cannot create") ? makeSpec(s.file, s.title, "failed") : s,
+  );
+  const report = reportFromSpecs(specs);
+  const evidence = computeEvidence(report);
+  assertEqual(evidence.fields.auditor_flow, "FAIL", "auditor_flow must reflect the real failure");
+  assertEqual(evidence.overallResult, "FAIL", "overall must be FAIL when a required flow genuinely failed");
+  assertTruthy(evidence.failedRequiredFields.includes("auditor_flow"), "auditor_flow must be listed in failed_required_fields");
+}
+
+// 7: tenant_isolation missing -> FAIL.
+function testTenantIsolationMissingYieldsOverallFail(): void {
+  const specs = fullSuiteSpecs().filter((s) => !s.file.includes("tenant-isolation"));
+  const evidence = computeEvidence(reportFromSpecs(specs));
+  assertEqual(evidence.fields.tenant_isolation, "NOT_RUN", "tenant_isolation must be NOT_RUN when no isolation spec ran");
+  assertEqual(evidence.overallResult, "FAIL", "a missing tenant_isolation coverage must fail the whole suite");
+}
+
+// 8: csrf NOT_RUN -> FAIL.
+function testCsrfNotRunYieldsOverallFail(): void {
+  const specs = fullSuiteSpecs().filter((s) => !s.title.includes("CSRF token is rejected"));
+  const evidence = computeEvidence(reportFromSpecs(specs));
+  assertEqual(evidence.fields.csrf, "NOT_RUN", "csrf must be NOT_RUN when its spec never ran");
+  assertEqual(evidence.overallResult, "FAIL", "a missing CSRF scenario must fail the whole suite");
+}
+
+// 9: session_rejection skipped -> FAIL.
+function testSessionRejectionSkippedYieldsOverallFail(): void {
+  const specs = fullSuiteSpecs().map((s) =>
+    s.title.includes("unauthenticated request is rejected") ? makeSpec(s.file, s.title, "skipped") : s,
+  );
+  const evidence = computeEvidence(reportFromSpecs(specs));
+  assertEqual(evidence.fields.session_rejection, "NOT_RUN", "a skipped session-rejection spec must resolve to NOT_RUN");
+  assertEqual(evidence.overallResult, "FAIL", "a skipped required session-rejection scenario must fail the whole suite");
+}
+
+// 10: OWNER lifecycle test PASS overall, one required step missing -> FAIL.
+function testOwnerLifecycleMissingStepYieldsOverallFail(): void {
+  const partialSteps = OWNER_LIFECYCLE_STEP_FIELDS.slice(0, 6).map((title) => ({ title }));
+  const specs = fullSuiteSpecs().map((s) =>
+    s.title.includes("create, confirm, reschedule") ? ownerLifecycleSpec(partialSteps) : s,
+  );
+  const evidence = computeEvidence(reportFromSpecs(specs));
+  assertEqual(evidence.fields.owner_cancelled_reminders_inactive, "NOT_RUN", "an unreached step must be NOT_RUN");
+  assertEqual(evidence.overallResult, "FAIL", "a missing OWNER lifecycle step must fail the whole suite even though the test itself passed");
+}
+
+// 11: OWNER lifecycle step failed -> FAIL.
+function testOwnerLifecycleFailedStepYieldsOverallFail(): void {
+  const steps = OWNER_LIFECYCLE_STEP_FIELDS.map((title) =>
+    title === "owner_old_reminder_invalidated" ? { title, error: { message: "boom" } } : { title },
+  );
+  const specs = fullSuiteSpecs().map((s) =>
+    s.title.includes("create, confirm, reschedule") ? ownerLifecycleSpec(steps) : s,
+  );
+  const evidence = computeEvidence(reportFromSpecs(specs));
+  assertEqual(evidence.fields.owner_old_reminder_invalidated, "FAIL", "an errored step must be reported as FAIL");
+  assertEqual(evidence.overallResult, "FAIL", "a failed OWNER lifecycle step must fail the whole suite");
+}
+
+// 12: raw test failure with all fields otherwise PASS -> FAIL.
+function testRawTestFailureYieldsOverallFailEvenWithAllFieldsPass(): void {
+  const specs = fullSuiteSpecs();
+  const report = reportFromSpecs(specs);
+  // Simulate an unrelated flaky/failed test outside the required set -
+  // stats.unexpected > 0 even though every required field's own spec
+  // still independently resolves PASS.
+  report.stats.unexpected = 1;
+  const evidence = computeEvidence(report);
+  assertEqual(evidence.requiredFieldsFailed, 0, "no required field itself failed in this scenario");
+  assertEqual(evidence.overallResult, "FAIL", "any raw unexpected test failure must fail the whole suite");
+}
+
+// 13: malformed JSON (unparseable) -> FAIL.
+function testMalformedJsonYieldsOverallFail(): void {
+  const evidence = computeEvidence(null, "Playwright JSON report at test-results/x.json could not be parsed: SyntaxError.");
+  assertEqual(evidence.overallResult, "FAIL", "an unparseable report must never yield PASS");
+  assertEqual(evidence.requiredFieldsNotRun, REQUIRED_FIELDS.length, "every required field must be NOT_RUN when the report could not be parsed");
+}
+
+// 14: zero tests -> FAIL.
+function testZeroTestsYieldsOverallFail(): void {
+  const evidence = computeEvidence({ suites: [], stats: { expected: 0, unexpected: 0, skipped: 0, flaky: 0 } });
+  assertEqual(evidence.overallResult, "FAIL", "zero total tests must never yield PASS");
+}
+
+// 15: inconsistent totals (invalid stats block) -> FAIL.
+function testInvalidStatsBlockYieldsOverallFail(): void {
+  const badReport = { suites: [{ specs: fullSuiteSpecs() }], stats: { expected: "10", unexpected: 0, skipped: 0, flaky: 0 } } as unknown as PlaywrightJsonReport;
+  const evidence = computeEvidence(badReport);
+  assertEqual(evidence.overallResult, "FAIL", "a malformed/non-numeric stats block must never yield PASS");
+  assertTruthy(evidence.parseError !== null, "an invalid stats block must be recorded as a parse error");
+}
+
+// 16: duplicate mapping with conflicting outcomes -> FAIL.
+function testDuplicateMappingConflictingOutcomesYieldsFail(): void {
+  const specs = [
+    makeSpec("e2e/role-restrictions.spec.ts", "MANAGER can perform operational administration (settings read succeeds)", "passed"),
+    makeSpec("e2e/role-restrictions.spec.ts", "MANAGER can perform operational administration (settings read succeeds)", "failed"),
+  ];
+  assertEqual(findOutcome(specs, "role-restrictions", "MANAGER can perform"), "FAIL", "a conflicting PASS+FAIL duplicate mapping must resolve to FAIL, never PASS");
+}
+
+function testCombineOutcomesRules(): void {
+  assertEqual(combineOutcomes([]), "NOT_RUN", "zero outcomes must combine to NOT_RUN");
+  assertEqual(combineOutcomes(["PASS", "PASS"]), "PASS", "all-PASS must combine to PASS");
+  assertEqual(combineOutcomes(["SKIPPED", "SKIPPED"]), "NOT_RUN", "all-SKIPPED must combine to NOT_RUN, never PASS");
+  assertEqual(combineOutcomes(["PASS", "FAIL"]), "FAIL", "any FAIL must dominate");
+  assertEqual(combineOutcomes(["PASS", "SKIPPED"]), "FAIL", "an ambiguous PASS+SKIPPED mix must never silently resolve to PASS");
+}
+
+// 17: all mandatory fields PASS and an optional/unrelated extra test missing -> PASS.
+function testExtraUnrelatedTestAbsentDoesNotAffectPass(): void {
+  // The full suite fixture already represents exactly the 10 required
+  // specs with nothing extra - this asserts adding one more UNRELATED
+  // passing spec (not mapped to any required field) has no effect on
+  // the PASS outcome either way.
+  const specs = [...fullSuiteSpecs(), makeSpec("e2e/some-other.spec.ts", "an unrelated diagnostic check", "passed")];
+  const evidence = computeEvidence(reportFromSpecs(specs));
+  assertEqual(evidence.overallResult, "PASS", "an extra unrelated passing test must not affect a genuine PASS");
+}
+
+// 18: stale PASS replaced by FAIL - modeled at the pure-function level:
+// re-computing evidence for a now-broken run must never be influenced
+// by a previous PASS computation (computeEvidence is a pure function
+// with no memoized/carried-over state).
+function testRecomputingEvidenceNeverCarriesOverAPriorPass(): void {
+  const passing = computeEvidence(reportFromSpecs(fullSuiteSpecs()));
+  assertEqual(passing.overallResult, "PASS", "sanity: the full suite fixture is genuinely PASS");
+  const broken = fullSuiteSpecs().filter((s) => !s.title.includes("MANAGER can perform"));
+  const failing = computeEvidence(reportFromSpecs(broken));
+  assertEqual(failing.overallResult, "FAIL", "a fresh computation for a broken run must be FAIL regardless of any prior PASS computation");
+}
+
+// 19: report contains missing/failed field names explicitly.
+function testMissingAndFailedFieldNamesAreReportedExplicitly(): void {
+  const specs = fullSuiteSpecs()
+    .filter((s) => !s.title.includes("CONTENT_EDITOR"))
+    .map((s) => (s.title.includes("AUDITOR cannot create") ? makeSpec(s.file, s.title, "failed") : s));
+  const evidence = computeEvidence(reportFromSpecs(specs));
+  assertEqual(JSON.stringify(evidence.missingRequiredFields), JSON.stringify(["content_editor_flow"]), "missing_required_fields must name exactly the NOT_RUN required field(s)");
+  assertEqual(JSON.stringify(evidence.failedRequiredFields), JSON.stringify(["auditor_flow"]), "failed_required_fields must name exactly the FAILED required field(s)");
+}
+
+// 20: no hardcoded PASS fallback - every required field defaults to
+// NOT_RUN before any spec is examined (verified structurally: an empty
+// report's fields are ALL NOT_RUN, never PASS).
+function testNoHardcodedPassFallback(): void {
+  const evidence = computeEvidence({ suites: [], stats: { expected: 0, unexpected: 0, skipped: 0, flaky: 0 } });
+  for (const field of REQUIRED_FIELDS) {
+    assertEqual(evidence.fields[field], "NOT_RUN", `${field} must default to NOT_RUN, never PASS, absent any evidence`);
+  }
+}
+
+// Part D item 14: OWNER-only / role-only / filtered-run partial-suite
+// fixtures - a focused Playwright execution must never produce PASS
+// evidence for the full MED-008 acceptance contract.
+
+function testOwnerOnlyRunYieldsOverallFail(): void {
+  const specs = fullSuiteSpecs().filter((s) => s.file.includes("owner-core-flow"));
+  const evidence = computeEvidence(reportFromSpecs(specs));
+  assertEqual(evidence.overallResult, "FAIL", "an OWNER-only focused run must never certify full MED-008 acceptance");
+  for (const field of REQUIRED_FLOW_FIELDS) {
+    if (field === "owner_flow") continue;
+    assertEqual(evidence.fields[field], "NOT_RUN", `${field} must be NOT_RUN in an OWNER-only run`);
+  }
+}
+
+function testRoleOnlyRunYieldsOverallFail(): void {
+  const specs = fullSuiteSpecs().filter((s) => s.file.includes("role-restrictions"));
+  const evidence = computeEvidence(reportFromSpecs(specs));
+  assertEqual(evidence.overallResult, "FAIL", "a role-only focused run must never certify full MED-008 acceptance");
+  for (const field of OWNER_LIFECYCLE_STEP_FIELDS) {
+    assertEqual(evidence.fields[field], "NOT_RUN", `${field} must be NOT_RUN when the OWNER lifecycle spec never ran`);
+  }
+}
+
+function testFilteredSingleTestRunYieldsOverallFail(): void {
+  const specs = fullSuiteSpecs().filter((s) => s.title.includes("MANAGER can perform"));
+  const evidence = computeEvidence(reportFromSpecs(specs));
+  assertEqual(evidence.fields.manager_flow, "PASS", "the one test that did run must still resolve correctly");
+  assertEqual(evidence.overallResult, "FAIL", "a single-test filtered run can never certify full MED-008 acceptance");
+  assertTruthy(evidence.missingRequiredFields.length >= REQUIRED_FIELDS.length - 1, "every other required field must be reported missing");
+}
+
 const checks: Array<() => void> = [
   testSpecOutcomePassed,
   testSpecOutcomeFailed,
@@ -191,6 +465,29 @@ const checks: Array<() => void> = [
   testOwnerLifecycleOutcomesReportNotRunForAMissingStep,
   testOwnerLifecycleOutcomesAllNotRunWhenSpecMissing,
   testFindSpecMatchesByFileAndTitleSubstring,
+  testFullSuiteAllFieldsPassYieldsOverallPass,
+  testManagerFlowMissingYieldsOverallFail,
+  testOperatorFlowSkippedYieldsOverallFail,
+  testContentEditorFlowMissingYieldsOverallFail,
+  testAuditorFlowFailedYieldsOverallFail,
+  testTenantIsolationMissingYieldsOverallFail,
+  testCsrfNotRunYieldsOverallFail,
+  testSessionRejectionSkippedYieldsOverallFail,
+  testOwnerLifecycleMissingStepYieldsOverallFail,
+  testOwnerLifecycleFailedStepYieldsOverallFail,
+  testRawTestFailureYieldsOverallFailEvenWithAllFieldsPass,
+  testMalformedJsonYieldsOverallFail,
+  testZeroTestsYieldsOverallFail,
+  testInvalidStatsBlockYieldsOverallFail,
+  testDuplicateMappingConflictingOutcomesYieldsFail,
+  testCombineOutcomesRules,
+  testExtraUnrelatedTestAbsentDoesNotAffectPass,
+  testRecomputingEvidenceNeverCarriesOverAPriorPass,
+  testMissingAndFailedFieldNamesAreReportedExplicitly,
+  testNoHardcodedPassFallback,
+  testOwnerOnlyRunYieldsOverallFail,
+  testRoleOnlyRunYieldsOverallFail,
+  testFilteredSingleTestRunYieldsOverallFail,
 ];
 
 let failures = 0;

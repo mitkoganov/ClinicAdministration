@@ -9,6 +9,20 @@
 //   npx playwright test    # playwright.config.ts's own "json" reporter
 //                           # always writes test-results/playwright-results.json
 //   node scripts/convert-playwright-json-to-evidence.ts test-results/playwright-results.json <report-path>
+//
+// MED-008 repair cycle (Codex finding, later cycle): `overall_result`
+// previously only failed on a raw Playwright test failure or a missing/
+// incomplete OWNER lifecycle step - every OTHER required MED-008 field
+// (manager_flow, operator_flow, content_editor_flow, auditor_flow,
+// tenant_isolation, csrf, session_rejection, and even owner_flow itself)
+// could sit at NOT_RUN while overall_result still reported PASS, so a
+// focused/partial Playwright run (e.g. `npx playwright test -g OWNER`)
+// could certify MED-008 acceptance evidence without the mandatory role/
+// authorization/isolation/CSRF scenarios ever executing. See
+// REQUIRED_FIELDS below - the single authoritative list every one of
+// these fields is drawn from; overall_result is PASS only when every
+// required field is exactly PASS (never NOT_RUN, never FAIL), in
+// addition to the raw test-count check.
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -78,9 +92,37 @@ export function findSpec(
   return specs.find((s) => s.file.includes(fileIncludes) && s.title.includes(titleIncludes));
 }
 
+export function findAllSpecs(
+  specs: PlaywrightSpec[],
+  fileIncludes: string,
+  titleIncludes: string,
+): PlaywrightSpec[] {
+  return specs.filter((s) => s.file.includes(fileIncludes) && s.title.includes(titleIncludes));
+}
+
+// MED-008 repair cycle (Codex finding): more than one spec can map to
+// the same required field (e.g. a retried/duplicated title match) - the
+// combination rule is never "take the first one found":
+//   - zero matches -> NOT_RUN (nothing to aggregate);
+//   - any match FAILED -> FAIL (a single real failure always wins);
+//   - every match SKIPPED -> NOT_RUN (never ran for real);
+//   - every match PASS -> PASS;
+//   - anything else (a PASS mixed with a SKIPPED, or an otherwise
+//     ambiguous combination) -> FAIL, never silently PASS - an
+//     unexplained partial result must never be presented as a clean
+//     required-field PASS.
+export function combineOutcomes(outcomes: Array<"PASS" | "FAIL" | "SKIPPED">): string {
+  if (outcomes.length === 0) return "NOT_RUN";
+  if (outcomes.some((o) => o === "FAIL")) return "FAIL";
+  if (outcomes.every((o) => o === "SKIPPED")) return "NOT_RUN";
+  if (outcomes.every((o) => o === "PASS")) return "PASS";
+  return "FAIL";
+}
+
 export function findOutcome(specs: PlaywrightSpec[], fileIncludes: string, titleIncludes: string): string {
-  const match = findSpec(specs, fileIncludes, titleIncludes);
-  return match ? specOutcome(match) : "NOT_RUN";
+  const matches = findAllSpecs(specs, fileIncludes, titleIncludes);
+  if (matches.length === 0) return "NOT_RUN";
+  return combineOutcomes(matches.map(specOutcome));
 }
 
 // MED-008 repair cycle (Codex finding): the OWNER lifecycle scenario
@@ -116,6 +158,139 @@ export function ownerLifecycleStepOutcomes(spec: PlaywrightSpec | undefined): Re
   return outcomes;
 }
 
+// The single authoritative required-field list (MED-008 repair cycle,
+// Codex finding) - every field here MUST be exactly "PASS" for
+// overall_result to ever be PASS. Never duplicated/redefined elsewhere -
+// both the converter itself and any other tool checking this evidence
+// (see .ai-workflow/scripts/run-review.ps1/run-acceptance-summary.ps1)
+// import this same constant rather than hand-maintaining their own copy.
+export const REQUIRED_FLOW_FIELDS = [
+  "owner_flow",
+  "manager_flow",
+  "operator_flow",
+  "content_editor_flow",
+  "auditor_flow",
+  "tenant_isolation",
+  "csrf",
+  "session_rejection",
+] as const;
+
+export const REQUIRED_FIELDS: readonly string[] = [
+  ...REQUIRED_FLOW_FIELDS,
+  ...OWNER_LIFECYCLE_STEP_FIELDS,
+];
+
+export interface EvidenceComputation {
+  testsTotal: number;
+  testsPassed: number;
+  testsFailed: number;
+  testsSkipped: number;
+  fields: Record<string, string>;
+  requiredFieldsTotal: number;
+  requiredFieldsPassed: number;
+  requiredFieldsFailed: number;
+  requiredFieldsNotRun: number;
+  missingRequiredFields: string[];
+  failedRequiredFields: string[];
+  overallResult: "PASS" | "FAIL";
+  parseError: string | null;
+}
+
+/** Pure evaluation of one parsed (or unparseable) Playwright JSON report
+ * into the full MED-008 evidence contract - no filesystem/git access, so
+ * this is directly testable against hand-built fixtures. `report` is
+ * `null` when the JSON file did not exist or failed to parse/validate;
+ * `parseError`, if given, is recorded and forces overall_result to FAIL
+ * regardless of anything else (a converter that cannot trust its input
+ * must never guess a PASS). */
+export function computeEvidence(report: PlaywrightJsonReport | null, parseError: string | null = null): EvidenceComputation {
+  const fields: Record<string, string> = {};
+  for (const field of REQUIRED_FIELDS) fields[field] = "NOT_RUN";
+
+  let testsTotal = 0;
+  let testsPassed = 0;
+  let testsFailed = 0;
+  let testsSkipped = 0;
+  let effectiveParseError = parseError;
+
+  if (report && !parseError) {
+    const stats = report.stats;
+    const statsValid =
+      stats != null &&
+      typeof stats.expected === "number" &&
+      typeof stats.unexpected === "number" &&
+      typeof stats.skipped === "number" &&
+      typeof stats.flaky === "number";
+
+    if (!statsValid) {
+      effectiveParseError = "Playwright JSON report is missing or has an invalid 'stats' block (expected/unexpected/skipped/flaky).";
+    } else {
+      testsPassed = stats.expected;
+      testsFailed = stats.unexpected;
+      testsSkipped = stats.skipped;
+      testsTotal = testsPassed + testsFailed + testsSkipped + stats.flaky;
+
+      const specs = collectSpecs(report.suites ?? []);
+      fields.owner_flow = findOutcome(specs, "owner-core-flow", "OWNER can log in");
+      fields.manager_flow = findOutcome(specs, "role-restrictions", "MANAGER can perform");
+      fields.operator_flow = findOutcome(specs, "role-restrictions", "OPERATOR cannot edit");
+      fields.content_editor_flow = findOutcome(specs, "role-restrictions", "CONTENT_EDITOR has no patient PII access");
+      fields.auditor_flow = findOutcome(specs, "role-restrictions", "AUDITOR cannot create a patient");
+      const isolationSpecs = findAllSpecs(specs, "tenant-isolation", "");
+      fields.tenant_isolation =
+        isolationSpecs.length > 0 ? combineOutcomes(isolationSpecs.map(specOutcome)) : "NOT_RUN";
+      fields.csrf = findOutcome(specs, "csrf-and-session", "CSRF token is rejected");
+      fields.session_rejection = findOutcome(specs, "csrf-and-session", "unauthenticated request is rejected");
+
+      const ownerLifecycleSpec = findSpec(specs, "owner-core-flow", "create, confirm, reschedule, and cancel");
+      const ownerOutcomes = ownerLifecycleStepOutcomes(ownerLifecycleSpec);
+      for (const field of OWNER_LIFECYCLE_STEP_FIELDS) fields[field] = ownerOutcomes[field];
+    }
+  }
+
+  const requiredFieldsPassed = REQUIRED_FIELDS.filter((f) => fields[f] === "PASS").length;
+  const requiredFieldsFailed = REQUIRED_FIELDS.filter((f) => fields[f] === "FAIL").length;
+  const requiredFieldsNotRun = REQUIRED_FIELDS.length - requiredFieldsPassed - requiredFieldsFailed;
+  const missingRequiredFields = REQUIRED_FIELDS.filter((f) => fields[f] === "NOT_RUN");
+  const failedRequiredFields = REQUIRED_FIELDS.filter((f) => fields[f] === "FAIL");
+
+  // Totals-consistency guard (Part C item 10): testsTotal is computed as
+  // the sum of its own parts by construction above, so this can only
+  // fail if one of those parts was itself NaN/negative - defense in
+  // depth against a corrupt-but-type-valid stats block.
+  const totalsConsistent =
+    testsPassed >= 0 &&
+    testsFailed >= 0 &&
+    testsSkipped >= 0 &&
+    testsPassed + testsFailed + testsSkipped <= testsTotal;
+
+  const overallResult: "PASS" | "FAIL" =
+    !effectiveParseError &&
+    totalsConsistent &&
+    testsTotal > 0 &&
+    testsFailed === 0 &&
+    requiredFieldsFailed === 0 &&
+    requiredFieldsNotRun === 0
+      ? "PASS"
+      : "FAIL";
+
+  return {
+    testsTotal,
+    testsPassed,
+    testsFailed,
+    testsSkipped,
+    fields,
+    requiredFieldsTotal: REQUIRED_FIELDS.length,
+    requiredFieldsPassed,
+    requiredFieldsFailed,
+    requiredFieldsNotRun,
+    missingRequiredFields,
+    failedRequiredFields,
+    overallResult,
+    parseError: effectiveParseError,
+  };
+}
+
 function main(): void {
   const [, , jsonPath, reportPath] = process.argv;
   if (!jsonPath || !reportPath) {
@@ -129,66 +304,21 @@ function main(): void {
     .toString()
     .trim();
   const completedAtUtc = new Date().toISOString().replace(/\.\d+Z$/, "Z");
-
-  let overallResult = "FAIL";
-  let testsTotal = 0;
-  let testsPassed = 0;
-  let testsFailed = 0;
-  let testsSkipped = 0;
-  const flows: Record<string, string> = {
-    owner_flow: "NOT_RUN",
-    manager_flow: "NOT_RUN",
-    operator_flow: "NOT_RUN",
-    content_editor_flow: "NOT_RUN",
-    auditor_flow: "NOT_RUN",
-    tenant_isolation: "NOT_RUN",
-    csrf: "NOT_RUN",
-    session_rejection: "NOT_RUN",
-  };
   const baseUrl = process.env.PLAYWRIGHT_BASE_URL ?? "http://localhost:3000";
-  let ownerLifecycleOutcomes: Record<string, string> = Object.fromEntries(
-    OWNER_LIFECYCLE_STEP_FIELDS.map((f) => [f, "NOT_RUN"]),
-  );
 
+  let report: PlaywrightJsonReport | null = null;
+  let parseError: string | null = null;
   if (existsSync(jsonPath)) {
-    const report: PlaywrightJsonReport = JSON.parse(readFileSync(jsonPath, "utf8"));
-    testsPassed = report.stats.expected;
-    testsFailed = report.stats.unexpected;
-    testsSkipped = report.stats.skipped;
-    testsTotal = testsPassed + testsFailed + testsSkipped + report.stats.flaky;
-    overallResult = testsFailed === 0 && testsTotal > 0 ? "PASS" : "FAIL";
-
-    const specs = collectSpecs(report.suites);
-    flows.owner_flow = findOutcome(specs, "owner-core-flow", "OWNER can log in");
-    flows.manager_flow = findOutcome(specs, "role-restrictions", "MANAGER can perform");
-    flows.operator_flow = findOutcome(specs, "role-restrictions", "OPERATOR cannot edit");
-    flows.content_editor_flow = findOutcome(specs, "role-restrictions", "CONTENT_EDITOR has no patient PII access");
-    flows.auditor_flow = findOutcome(specs, "role-restrictions", "AUDITOR cannot create a patient");
-    const isolationSpecs = specs.filter((s) => s.file.includes("tenant-isolation"));
-    flows.tenant_isolation =
-      isolationSpecs.length > 0
-        ? isolationSpecs.every((s) => specOutcome(s) === "PASS")
-          ? "PASS"
-          : "FAIL"
-        : "NOT_RUN";
-    flows.csrf = findOutcome(specs, "csrf-and-session", "CSRF token is rejected");
-    flows.session_rejection = findOutcome(specs, "csrf-and-session", "unauthenticated request is rejected");
-
-    const ownerLifecycleSpec = findSpec(
-      specs,
-      "owner-core-flow",
-      "create, confirm, reschedule, and cancel",
-    );
-    ownerLifecycleOutcomes = ownerLifecycleStepOutcomes(ownerLifecycleSpec);
-    // The whole-suite PASS is never true unless the owner lifecycle
-    // ACTUALLY ran and every one of its steps passed - a suite where
-    // every OTHER test passes but this spec is missing/incomplete must
-    // never be reported as a clean PASS (the exact gap this repair
-    // cycle exists to close).
-    if (Object.values(ownerLifecycleOutcomes).some((v) => v !== "PASS")) {
-      overallResult = "FAIL";
+    try {
+      report = JSON.parse(readFileSync(jsonPath, "utf8")) as PlaywrightJsonReport;
+    } catch (err) {
+      // Never leak raw JSON/file content into the evidence report -
+      // only a short, generic diagnosis.
+      parseError = `Playwright JSON report at ${jsonPath} could not be parsed: ${err instanceof Error ? err.name : "unknown error"}.`;
     }
   }
+
+  const evidence = computeEvidence(report, parseError);
 
   const lines: string[] = [];
   lines.push("# MED-008 Playwright E2E evidence");
@@ -200,24 +330,32 @@ function main(): void {
   lines.push(`git_commit: ${gitCommit}`);
   lines.push(`base_url: ${baseUrl}`);
   lines.push(`browser: chromium`);
-  lines.push(`tests_total: ${testsTotal}`);
-  lines.push(`tests_passed: ${testsPassed}`);
-  lines.push(`tests_failed: ${testsFailed}`);
-  lines.push(`tests_skipped: ${testsSkipped}`);
-  for (const [key, value] of Object.entries(flows)) {
-    lines.push(`${key}: ${value}`);
+  lines.push(`tests_total: ${evidence.testsTotal}`);
+  lines.push(`tests_passed: ${evidence.testsPassed}`);
+  lines.push(`tests_failed: ${evidence.testsFailed}`);
+  lines.push(`tests_skipped: ${evidence.testsSkipped}`);
+  for (const field of REQUIRED_FIELDS) {
+    lines.push(`${field}: ${evidence.fields[field]}`);
   }
-  for (const field of OWNER_LIFECYCLE_STEP_FIELDS) {
-    lines.push(`${field}: ${ownerLifecycleOutcomes[field]}`);
+  lines.push(`required_fields_total: ${evidence.requiredFieldsTotal}`);
+  lines.push(`required_fields_passed: ${evidence.requiredFieldsPassed}`);
+  lines.push(`required_fields_failed: ${evidence.requiredFieldsFailed}`);
+  lines.push(`required_fields_not_run: ${evidence.requiredFieldsNotRun}`);
+  lines.push(`missing_required_fields: ${evidence.missingRequiredFields.join(",")}`);
+  lines.push(`failed_required_fields: ${evidence.failedRequiredFields.join(",")}`);
+  if (evidence.parseError) {
+    lines.push(`parse_error: ${evidence.parseError}`);
   }
-  lines.push(`overall_result: ${overallResult}`);
+  lines.push(`overall_result: ${evidence.overallResult}`);
   lines.push(`completed_at_utc: ${completedAtUtc}`);
   lines.push("```");
   lines.push("");
   lines.push(
     "Derived exclusively from Playwright's own JSON reporter output (never hand-parsed " +
       "terminal text). No traces, screenshots, or raw JSON are embedded above - only " +
-      "per-flow PASS/FAIL/NOT_RUN outcomes and aggregate counts.",
+      "per-field PASS/FAIL/NOT_RUN outcomes and aggregate counts. overall_result is PASS " +
+      "only when every required field above is exactly PASS - a focused/partial Playwright " +
+      "run (missing required scenarios) can never produce a passing report.",
   );
 
   const dir = dirname(reportPath);
@@ -227,7 +365,7 @@ function main(): void {
   renameSync(tempPath, reportPath);
   console.log(`Playwright evidence written to ${reportPath}`);
 
-  if (overallResult !== "PASS") process.exit(1);
+  if (evidence.overallResult !== "PASS") process.exit(1);
 }
 
 // Only runs when invoked directly (`node scripts/convert-playwright-json-to-evidence.ts`)

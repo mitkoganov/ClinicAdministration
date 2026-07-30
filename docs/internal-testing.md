@@ -378,6 +378,27 @@ never ran (spec missing, or the test aborted early) reports `NOT_RUN`,
 never a fabricated `PASS`, and the overall Playwright result is never
 `PASS` unless every one of those fields is.
 
+**`overall_result` requires the COMPLETE MED-008 suite, never a focused
+subset** (MED-008 repair cycle, Codex finding: a run filtered to just the
+OWNER scenario - or any other subset - used to still report `overall_
+result: PASS`, since only raw test failures and OWNER-step completeness
+were checked). `playwright-validation.md`'s `overall_result` is now
+gated on one single authoritative required-field list
+(`REQUIRED_FIELDS` in `frontend/scripts/convert-playwright-json-to-
+evidence.ts`) covering every mandatory scenario - `owner_flow`,
+`manager_flow`, `operator_flow`, `content_editor_flow`, `auditor_flow`,
+`tenant_isolation`, `csrf`, `session_rejection`, and all ten OWNER
+lifecycle steps: `PASS` requires every one of them to be exactly `PASS`
+(never `NOT_RUN`, never `FAIL`), in addition to zero raw test failures.
+The report also records `required_fields_total/passed/failed/not_run`
+and explicit `missing_required_fields`/`failed_required_fields` name
+lists, so a reviewer never has to infer which scenario was skipped from
+`overall_result` alone. Running `npx playwright test -g <pattern>` (or
+any other filtered subset) is useful for local debugging, but its
+resulting evidence can never certify MED-008 acceptance - always run
+the complete suite (`npm run e2e:evidence`, no `-g` filter) before
+treating `playwright-validation.md` as final evidence.
+
 ## Stopping / restarting / persistence
 
 ```
