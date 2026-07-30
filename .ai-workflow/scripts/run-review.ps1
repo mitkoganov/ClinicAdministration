@@ -108,6 +108,22 @@
 # result, never embeds the raw verbose body, and produces a summary far
 # smaller than the raw input. Exits non-zero without invoking Codex if
 # any assertion fails.
+#
+# Official MED-008 review workflow (Codex repair finding: the evidence-
+# freshness gate trusted a report's own recorded git_commit == HEAD even
+# when the reviewed tree also included staged/unstaged changes on top of
+# HEAD) - a real (non -DryRun/-ValidateProvenance) MED-008 review now
+# REQUIRES a clean source tree first, or it refuses outright before any
+# packet is built or Codex is invoked (see Get-Med008DirtySourcePaths):
+#   1. commit every source/config/doc/test/migration change - the only
+#      paths allowed to stay dirty are under reports/, and even a
+#      STAGED reports/ path is refused (reports/ must never be staged
+#      or committed at all);
+#   2. regenerate every MED-008 evidence report against the exact new
+#      HEAD;
+#   3. run this script in Incremental/official mode.
+# `git add reports/...` is never the fix for a refusal here - reports/
+# being dirty is fine; anything ELSE being dirty is the problem.
 
 param(
     [switch]$DryRun, [switch]$ValidateProvenance, [switch]$ValidateDiffCollection,
@@ -230,6 +246,93 @@ function Resolve-TaskContext {
         GateEnabled     = ($resolvedTaskId -eq "MED-008")
         Branch          = $branch
     }
+}
+
+function Get-Med008DirtySourcePaths {
+    <#
+      MED-008 repair cycle (Codex finding): the evidence-freshness gate
+      (Get-Med008EvidenceGateFailures, above) compares a report's own
+      recorded `git_commit` against HEAD - but Incremental/uncommitted
+      review mode explicitly reviews HEAD PLUS any staged/unstaged
+      working-tree changes on top of it. A dirty tree can therefore
+      present PASS evidence that was genuinely generated for HEAD while
+      the packet actually reviews different, unvalidated code.
+
+      For an official MED-008 review, this closes that gap the other
+      direction: refuse the review outright unless the ONLY dirty paths
+      are under reports/ (a generated, deliberately-never-committed
+      evidence directory). Checks THREE independent sources, never just
+      one - `git diff` alone would miss staged changes, and neither
+      `git diff` nor `git diff --cached` reports untracked files:
+
+        - staged changes (`git diff --cached --name-status`) - ANY
+          staged path is a violation, INCLUDING one under reports/ (see
+          "Reports allowance" in docs/internal-testing.md - reports/
+          must never be staged/committed at all, so a staged reports/
+          file is itself a policy violation, not merely a stale one);
+        - unstaged tracked changes (`git diff --name-status`) - a
+          violation unless the path is under reports/;
+        - untracked files (`git status --porcelain` `??` entries) - a
+          violation unless the path is under reports/.
+
+      Returns a list of violation objects (Path, Status, Staged,
+      Unstaged, Untracked, Reason) - deliberately no diff/file content,
+      only paths and status codes, so a preflight failure message is
+      always safe to print in full.
+    #>
+    param([Parameter(Mandatory)][string]$RepoRoot)
+
+    $violations = [System.Collections.Generic.List[object]]::new()
+
+    function Test-UnderReportsDir {
+        param([string]$RelPath)
+        $normalized = $RelPath -replace '\\', '/'
+        return $normalized -eq "reports" -or $normalized.StartsWith("reports/")
+    }
+
+    $stagedLines = @(& git -C $RepoRoot diff --cached --name-status)
+    foreach ($line in $stagedLines) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $fields = $line -split "`t"
+        $statusCode = $fields[0]
+        $path = if ($statusCode.StartsWith("R") -or $statusCode.StartsWith("C")) { $fields[2] } else { $fields[1] }
+        $violations.Add([PSCustomObject]@{
+            Path = ($path -replace '\\', '/'); Status = $statusCode
+            Staged = $true; Unstaged = $false; Untracked = $false
+            Reason = "staged change - reports/ must never be staged/committed, and no other path may be staged for an official MED-008 review"
+        })
+    }
+
+    $unstagedLines = @(& git -C $RepoRoot diff --name-status)
+    foreach ($line in $unstagedLines) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $fields = $line -split "`t"
+        $statusCode = $fields[0]
+        $path = if ($statusCode.StartsWith("R") -or $statusCode.StartsWith("C")) { $fields[2] } else { $fields[1] }
+        $relNorm = $path -replace '\\', '/'
+        if (Test-UnderReportsDir -RelPath $relNorm) { continue }
+        $violations.Add([PSCustomObject]@{
+            Path = $relNorm; Status = $statusCode
+            Staged = $false; Unstaged = $true; Untracked = $false
+            Reason = "unstaged source/config/doc/test change outside reports/ - commit it first, then regenerate evidence for the new HEAD before reviewing"
+        })
+    }
+
+    $statusLines = @(& git -C $RepoRoot status --porcelain=v1)
+    foreach ($line in $statusLines) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if (-not $line.StartsWith("??")) { continue }
+        $path = $line.Substring(3).Trim().Trim('"')
+        $relNorm = $path -replace '\\', '/'
+        if (Test-UnderReportsDir -RelPath $relNorm) { continue }
+        $violations.Add([PSCustomObject]@{
+            Path = $relNorm; Status = "??"
+            Staged = $false; Unstaged = $false; Untracked = $true
+            Reason = "untracked source file outside reports/ - an official MED-008 review requires a clean source tree"
+        })
+    }
+
+    return $violations
 }
 
 function Get-SafeFence {
@@ -603,8 +706,8 @@ function Merge-ContextWindows {
 $script:FullEmbedLineThreshold = 60
 # Lines of untouched surrounding source kept on each side of a changed
 # region when reporting WHICH lines changed - deliberately small, since
-# the combined unified diff above already embeds 80 lines of real source
-# context per hunk (see --unified=80 below); this only needs to be wide
+# the combined unified diff above already embeds 40 lines of real source
+# context per hunk (see --unified=40 below); this only needs to be wide
 # enough to describe a sensible enclosing region, not to re-duplicate
 # that already-embedded text a second time (which is what made an
 # earlier version of this excerpt strategy blow the packet budget).
@@ -630,7 +733,7 @@ function Get-SelfContainedFileExcerpt {
           each window is reported by LINE RANGE, not by re-embedding the
           source text a second time. The actual text for every one of
           those lines is already fully present in the combined unified
-          diff section above (--unified=80: 80 lines of real, embedded
+          diff section above (--unified=40: 40 lines of real, embedded
           source context per hunk) - duplicating it again here was what
           made an earlier version of this excerpt strategy blow the
           packet's 950000-character budget across a long-lived branch's
@@ -661,7 +764,7 @@ function Get-SelfContainedFileExcerpt {
         $windows = Merge-ContextWindows -Ranges $ranges -ContextLines $script:ExcerptContextLines -TotalLines $totalLines
         $parts = [System.Collections.Generic.List[string]]::new()
         foreach ($w in $windows) {
-            $parts.Add("Changed region: current lines $($w.Start)-$($w.End) of $totalLines - the full source text for this range is embedded in full within the combined unified diff section above (--unified=80 context).")
+            $parts.Add("Changed region: current lines $($w.Start)-$($w.End) of $totalLines - the full source text for this range is embedded in full within the combined unified diff section above (--unified=40 context).")
         }
         return [PSCustomObject]@{ Mode = "diff-plus-context"; Content = ($parts -join "`n"); Windows = $windows }
     } catch {
@@ -1043,11 +1146,11 @@ function Build-ReviewPacket {
     # bare "every line is new" hunk, no surrounding context) - the
     # per-file "Tracked changed file (full current content)" section
     # created later in this function already embeds that same file's
-    # complete final content in full, so a --unified=80 rendering of a
+    # complete final content in full, so a --unified=40 rendering of a
     # pure addition here would be near-total duplication (every line
     # appears twice in the packet for zero additional review value,
     # since there is no "before" state to contrast against). Modified/
-    # renamed/deleted files keep their full --unified=80 context here,
+    # renamed/deleted files keep their full --unified=40 context here,
     # where the delta itself (not just the final state) is the evidence
     # that matters. This does not weaken Tier 1/completeness: added files
     # remain Tier 1 via their own per-file section either way (see the
@@ -1080,14 +1183,14 @@ function Build-ReviewPacket {
     # already excludes "reports" from the general file-scanning/candidate
     # collection above; this pathspec exclusion is the same exclusion
     # applied to the raw diff command itself, which was never wired to it.
-    $fullDiffLines = & git -C $RepoRoot diff --no-ext-diff -M --unified=80 @diffRangeArg -- . @diffPathspecExclusions ":(exclude)reports"
+    $fullDiffLines = & git -C $RepoRoot diff --no-ext-diff -M --unified=40 @diffRangeArg -- . @diffPathspecExclusions ":(exclude)reports"
     $fullDiff = ($fullDiffLines | Out-String).Trim()
     if ([string]::IsNullOrWhiteSpace($fullDiff)) { $fullDiff = "(empty relative to $baselineDescription, after excluding wholly-added files below - either no tracked-file changes at all, or every tracked change in range is itself a wholly-added file.)" }
     $addedFilesNote = if ($addedFilePaths.Count -gt 0) {
         "`n`nWholly-added files ($($addedFilePaths.Count)) are intentionally NOT re-diffed here (this would just repeat every line as a `"+`" addition with zero prior state to contrast against) - each has its own full-content `"Tracked changed file`"/`"Untracked file`" section below instead, which is the complete review evidence for a pure addition:`n" + ($addedFilePaths -join "`n")
     } else { "" }
     $diffFence = Get-SafeFence -Content $fullDiff
-    Add-Section -Title "git diff --no-ext-diff -M --unified=80 $diffRangeArg (tracked MODIFIED/renamed/deleted file changes, relative to $baselineDescription - wholly-added files are excluded here, see note)" -RelPath "(git diff)" `
+    Add-Section -Title "git diff --no-ext-diff -M --unified=40 $diffRangeArg (tracked MODIFIED/renamed/deleted file changes, relative to $baselineDescription - wholly-added files are excluded here, see note)" -RelPath "(git diff)" `
         -Content "$diffFence`ndiff`n$fullDiff`n$diffFence$addedFilesNote" -Tier 1
 
     # In Incremental mode, every file the diff touches is Tier 1 (never
@@ -2342,6 +2445,124 @@ Some task
         if ($pyPacket.AuthoredNotes -and (Test-PacketHasUnsupportedReference -Tooling_AuthoredText ($pyPacket.AuthoredNotes -join "`n")).Count -gt 0) {
             $failures.Add("Scenario 40: a real packet build's authored notes contain an unsupported working-tree reference.")
         }
+
+        # ---------------------------------------------------------------
+        # 41-50: MED-008 clean-source-tree review gate (Codex repair
+        # finding: the evidence-freshness gate compared report git_commit
+        # only to HEAD, but a dirty tree can include staged/unstaged
+        # source on top of HEAD - Get-Med008DirtySourcePaths closes that
+        # gap). Settle the disposable repo to a clean, committed state
+        # first so each scenario below starts from a known baseline.
+        # ---------------------------------------------------------------
+        & git -C $tempRepo add -A *>$null
+        & git -C $tempRepo commit -q -m "settle before clean-source-tree gate scenarios" --allow-empty *>$null
+
+        # 41: clean source + untracked reports -> PASS (no violations).
+        New-Item -ItemType Directory -Path (Join-Path $tempRepo "reports") -Force | Out-Null
+        Set-Content -Path (Join-Path $tempRepo "reports/scenario41-evidence.md") -Value "evidence`n" -NoNewline
+        $v41 = Get-Med008DirtySourcePaths -RepoRoot $tempRepo
+        if ($v41.Count -ne 0) { $failures.Add("Scenario 41: clean source + untracked reports/ incorrectly reported $($v41.Count) violation(s).") }
+        Remove-Item -Recurse -Force (Join-Path $tempRepo "reports") -ErrorAction SilentlyContinue
+
+        # 42: unstaged backend-shaped change -> FAIL.
+        New-Item -ItemType Directory -Path (Join-Path $tempRepo "backend") -Force | Out-Null
+        Set-Content -Path (Join-Path $tempRepo "backend/scenario42.py") -Value "x = 1`n" -NoNewline
+        & git -C $tempRepo add "backend/scenario42.py" *>$null
+        & git -C $tempRepo commit -q -m "add backend/scenario42.py" *>$null
+        Set-Content -Path (Join-Path $tempRepo "backend/scenario42.py") -Value "x = 2`n" -NoNewline
+        $v42 = Get-Med008DirtySourcePaths -RepoRoot $tempRepo
+        if (-not ($v42 | Where-Object { $_.Path -eq "backend/scenario42.py" -and $_.Unstaged })) {
+            $failures.Add("Scenario 42: an unstaged backend change was not reported as a dirty-source violation.")
+        }
+        & git -C $tempRepo checkout -q -- "backend/scenario42.py" *>$null
+
+        # 43: staged frontend-shaped change -> FAIL.
+        New-Item -ItemType Directory -Path (Join-Path $tempRepo "frontend") -Force | Out-Null
+        Set-Content -Path (Join-Path $tempRepo "frontend/scenario43.ts") -Value "export const x = 1;`n" -NoNewline
+        & git -C $tempRepo add "frontend/scenario43.ts" *>$null
+        & git -C $tempRepo commit -q -m "add frontend/scenario43.ts" *>$null
+        Set-Content -Path (Join-Path $tempRepo "frontend/scenario43.ts") -Value "export const x = 2;`n" -NoNewline
+        & git -C $tempRepo add "frontend/scenario43.ts" *>$null
+        $v43 = Get-Med008DirtySourcePaths -RepoRoot $tempRepo
+        if (-not ($v43 | Where-Object { $_.Path -eq "frontend/scenario43.ts" -and $_.Staged })) {
+            $failures.Add("Scenario 43: a staged frontend change was not reported as a dirty-source violation.")
+        }
+        & git -C $tempRepo reset -q *>$null
+        & git -C $tempRepo checkout -q -- "frontend/scenario43.ts" *>$null
+
+        # 44: untracked source file -> FAIL.
+        Set-Content -Path (Join-Path $tempRepo "backend/scenario44_untracked.py") -Value "y = 1`n" -NoNewline
+        $v44 = Get-Med008DirtySourcePaths -RepoRoot $tempRepo
+        if (-not ($v44 | Where-Object { $_.Path -eq "backend/scenario44_untracked.py" -and $_.Untracked })) {
+            $failures.Add("Scenario 44: an untracked source file was not reported as a dirty-source violation.")
+        }
+        Remove-Item -Force (Join-Path $tempRepo "backend/scenario44_untracked.py") -ErrorAction SilentlyContinue
+
+        # 45: modified documentation -> FAIL.
+        Set-Content -Path (Join-Path $tempRepo "README.md") -Value "# base`nscenario45`n" -NoNewline
+        $v45 = Get-Med008DirtySourcePaths -RepoRoot $tempRepo
+        if (-not ($v45 | Where-Object { $_.Path -eq "README.md" })) {
+            $failures.Add("Scenario 45: a modified documentation file (README.md) was not reported as a dirty-source violation.")
+        }
+        & git -C $tempRepo checkout -q -- "README.md" *>$null
+
+        # 46: modified review tooling -> FAIL.
+        New-Item -ItemType Directory -Path (Join-Path $tempRepo ".ai-workflow/scripts") -Force | Out-Null
+        Set-Content -Path (Join-Path $tempRepo ".ai-workflow/scripts/scenario46.ps1") -Value "# v1`n" -NoNewline
+        & git -C $tempRepo add ".ai-workflow/scripts/scenario46.ps1" *>$null
+        & git -C $tempRepo commit -q -m "add .ai-workflow/scripts/scenario46.ps1" *>$null
+        Set-Content -Path (Join-Path $tempRepo ".ai-workflow/scripts/scenario46.ps1") -Value "# v2`n" -NoNewline
+        $v46 = Get-Med008DirtySourcePaths -RepoRoot $tempRepo
+        if (-not ($v46 | Where-Object { $_.Path -eq ".ai-workflow/scripts/scenario46.ps1" })) {
+            $failures.Add("Scenario 46: a modified review-tooling file was not reported as a dirty-source violation.")
+        }
+        & git -C $tempRepo checkout -q -- ".ai-workflow/scripts/scenario46.ps1" *>$null
+
+        # 47: unstaged report -> PASS.
+        New-Item -ItemType Directory -Path (Join-Path $tempRepo "reports") -Force | Out-Null
+        Set-Content -Path (Join-Path $tempRepo "reports/scenario47.md") -Value "v1`n" -NoNewline
+        & git -C $tempRepo add "reports/scenario47.md" *>$null
+        & git -C $tempRepo commit -q -m "add reports/scenario47.md" *>$null
+        Set-Content -Path (Join-Path $tempRepo "reports/scenario47.md") -Value "v2`n" -NoNewline
+        $v47 = Get-Med008DirtySourcePaths -RepoRoot $tempRepo
+        if ($v47 | Where-Object { $_.Path -eq "reports/scenario47.md" }) {
+            $failures.Add("Scenario 47: an unstaged reports/ change was incorrectly reported as a dirty-source violation.")
+        }
+        & git -C $tempRepo checkout -q -- "reports/scenario47.md" *>$null
+
+        # 48: untracked report -> PASS.
+        Set-Content -Path (Join-Path $tempRepo "reports/scenario48_untracked.md") -Value "new`n" -NoNewline
+        $v48 = Get-Med008DirtySourcePaths -RepoRoot $tempRepo
+        if ($v48 | Where-Object { $_.Path -eq "reports/scenario48_untracked.md" }) {
+            $failures.Add("Scenario 48: an untracked reports/ file was incorrectly reported as a dirty-source violation.")
+        }
+        Remove-Item -Force (Join-Path $tempRepo "reports/scenario48_untracked.md") -ErrorAction SilentlyContinue
+
+        # 49: staged report -> FAIL (reports/ must never be staged/committed).
+        Set-Content -Path (Join-Path $tempRepo "reports/scenario47.md") -Value "v3 staged`n" -NoNewline
+        & git -C $tempRepo add "reports/scenario47.md" *>$null
+        $v49 = Get-Med008DirtySourcePaths -RepoRoot $tempRepo
+        if (-not ($v49 | Where-Object { $_.Path -eq "reports/scenario47.md" -and $_.Staged })) {
+            $failures.Add("Scenario 49: a staged reports/ change was not reported as a dirty-source violation.")
+        }
+        & git -C $tempRepo reset -q *>$null
+        & git -C $tempRepo checkout -q -- "reports/scenario47.md" *>$null
+        Remove-Item -Recurse -Force (Join-Path $tempRepo "reports") -ErrorAction SilentlyContinue
+
+        # 50: Get-Med008DirtySourcePaths is a pure git-state function,
+        # never task-aware itself - task-scoping (MED-008 only, never
+        # MED-009/generic reviews) happens exclusively at the call site
+        # in this script's main body (gated on
+        # $taskSpecificEvidenceGateEnabled, itself already covered by
+        # Scenarios 25-28's Resolve-TaskContext/GateEnabled assertions
+        # above) - confirmed here by checking the function's own
+        # signature takes no TaskId/GateEnabled parameter at all.
+        $dirtyPathsFunctionParams = (Get-Command Get-Med008DirtySourcePaths).Parameters.Keys
+        if ($dirtyPathsFunctionParams -contains "TaskId" -or $dirtyPathsFunctionParams -contains "GateEnabled") {
+            $failures.Add("Scenario 50: Get-Med008DirtySourcePaths unexpectedly takes a task-scoping parameter - it must stay a pure, task-agnostic git-state check, with scoping applied only at the call site.")
+        }
+        & git -C $tempRepo add -A *>$null
+        & git -C $tempRepo commit -q -m "settle after clean-source-tree gate scenarios" --allow-empty *>$null
     } finally {
         Remove-Item -Recurse -Force $tempRepo -ErrorAction SilentlyContinue
     }
@@ -2352,7 +2573,7 @@ Some task
         exit 1
     }
 
-    Write-Host "Diff-collection validation PASSED (40 scenarios, disposable repo at $tempRepo, now removed)."
+    Write-Host "Diff-collection validation PASSED (50 scenarios, disposable repo at $tempRepo, now removed)."
     exit 0
 }
 
@@ -2499,6 +2720,32 @@ Write-Host "resolved_task_id: $(if ($resolvedTaskId) { $resolvedTaskId } else { 
 Write-Host "task_detection_source: $taskDetectionSource"
 Write-Host "task_specific_evidence_gate: $(if ($taskSpecificEvidenceGateEnabled) { 'enabled' } else { 'disabled' })"
 Write-Host "task_specific_evidence_required_report_count: $requiredTaskSpecificReportCount"
+
+# MED-008 repair cycle (Codex finding): an OFFICIAL MED-008 review
+# requires a clean source tree (reports/ excepted) BEFORE the packet is
+# built or Codex is invoked - see Get-Med008DirtySourcePaths above.
+# Scoped to the task-specific gate (never a generic contract change for
+# every other task's review) per this cycle's own explicit preference,
+# AND only for a genuine official review - never -DryRun/
+# -ValidateProvenance, which are tooling/inspection aids that
+# deliberately build a packet without invoking Codex or producing any
+# evidence-bearing review result, and would otherwise be unusable while
+# iterating on this very script's own uncommitted changes.
+if ($taskSpecificEvidenceGateEnabled -and -not $DryRun -and -not $ValidateProvenance) {
+    $dirtySourcePaths = Get-Med008DirtySourcePaths -RepoRoot $root
+    if ($dirtySourcePaths.Count -gt 0) {
+        Write-Host "review_source_tree_clean: false"
+        foreach ($violation in $dirtySourcePaths) {
+            Write-Host "dirty_source_path: $($violation.Path)"
+            Write-Host "dirty_source_status: $($violation.Status)"
+        }
+        Write-Error ("Official MED-008 review refused: the source tree is not clean (reports/ is the only allowed dirty path, and even a REPORTS/ path must never be staged). " +
+            "Commit every source/config/doc/test change first, regenerate evidence for the new HEAD, then re-run this review. " +
+            "$($dirtySourcePaths.Count) dirty path(s) listed above.")
+        exit 1
+    }
+    Write-Host "review_source_tree_clean: true"
+}
 
 $packet = Build-ReviewPacket -RepoRoot $root -ProtectedBranches $config.protectedBranches `
     -Incremental:$Incremental -BaselineCommit $BaselineCommit -ToCommit $ToCommit `
