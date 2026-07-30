@@ -98,6 +98,57 @@ function Get-OverallResult {
     return "MISSING"
 }
 
+# MED-008 repair cycle (Codex finding): the SAME authoritative required-
+# field list frontend/scripts/convert-playwright-json-to-evidence.ts's
+# own REQUIRED_FIELDS constant defines - kept here as an independent
+# second copy so acceptance-summary.md never has to trust the
+# converter's overall_result alone (defense in depth). Keep in sync with
+# that TS constant and .ai-workflow/scripts/run-review.ps1's own copy if
+# the required field set ever changes.
+$Med008RequiredPlaywrightFields = @(
+    "owner_flow", "manager_flow", "operator_flow", "content_editor_flow",
+    "auditor_flow", "tenant_isolation", "csrf", "session_rejection",
+    "owner_patient_created", "owner_appointment_created", "owner_appointment_confirmed",
+    "owner_initial_reminder_found", "owner_appointment_rescheduled",
+    "owner_old_reminder_invalidated", "owner_new_reminder_materialized",
+    "owner_appointment_cancelled", "owner_cancelled_reminders_inactive", "owner_flow_cleanup"
+)
+
+function Get-PlaywrightEvidenceDefenseResult {
+    <#
+      Independently re-derives PASS/FAIL for playwright-validation.md -
+      never trusts its own overall_result field alone. Returns "FAIL" if
+      the report is missing, has no machine-readable block, has any
+      required field missing/not exactly PASS, or a non-zero required-
+      fields-not-run/failed counter or non-empty missing/failed name
+      list - "PASS" only when every one of those independently checks
+      out too.
+    #>
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return "MISSING" }
+    $content = Get-Content -Raw -Encoding utf8 -Path $Path
+    $match = [regex]::Match($content, '```[^\r\n]*\r?\n(?<body>.*?)\r?\n```', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+    if (-not $match.Success) { return "FAIL" }
+    $fields = @{}
+    foreach ($line in ($match.Groups["body"].Value -split "`r?`n")) {
+        $parts = $line -split ":", 2
+        if ($parts.Count -eq 2) { $fields[$parts[0].Trim()] = $parts[1].Trim() }
+    }
+    if ($fields["overall_result"] -ne "PASS") { return "FAIL" }
+    foreach ($counterField in @("required_fields_not_run", "required_fields_failed")) {
+        if (-not $fields.ContainsKey($counterField)) { return "FAIL" }
+        $counterValue = 0
+        if (-not [int]::TryParse($fields[$counterField], [ref]$counterValue) -or $counterValue -ne 0) { return "FAIL" }
+    }
+    foreach ($listField in @("missing_required_fields", "failed_required_fields")) {
+        if ($fields.ContainsKey($listField) -and -not [string]::IsNullOrWhiteSpace($fields[$listField])) { return "FAIL" }
+    }
+    foreach ($field in $Med008RequiredPlaywrightFields) {
+        if (-not $fields.ContainsKey($field) -or $fields[$field] -ne "PASS") { return "FAIL" }
+    }
+    return "PASS"
+}
+
 function Get-MigrationOverallResult {
     param([string]$Path)
     if (-not (Test-Path $Path)) { return "MISSING" }
@@ -246,7 +297,10 @@ if ($ValidateDefectProvenance) {
 
 $evidenceDir = "reports\feature-med-008-internal-test-environment-e2e-stabilization"
 $smokeResult = Get-OverallResult -Path (Join-Path $repoRoot "$evidenceDir\smoke-validation.md")
-$playwrightResult = Get-OverallResult -Path (Join-Path $repoRoot "$evidenceDir\playwright-validation.md")
+# Never trusts playwright-validation.md's own overall_result alone (MED-008
+# repair cycle, Codex finding) - Get-PlaywrightEvidenceDefenseResult
+# independently re-derives PASS/FAIL from every required field.
+$playwrightResult = Get-PlaywrightEvidenceDefenseResult -Path (Join-Path $repoRoot "$evidenceDir\playwright-validation.md")
 $backupRestoreResult = Get-OverallResult -Path (Join-Path $repoRoot "$evidenceDir\backup-restore-validation.md")
 $runtimeResult = Get-OverallResult -Path (Join-Path $repoRoot "$evidenceDir\runtime-validation.md")
 $migrationResult = Get-MigrationOverallResult -Path (Join-Path $repoRoot "reports\migration-validation-latest.md")

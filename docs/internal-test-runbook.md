@@ -92,6 +92,17 @@ login is silently never sent on the next request. Always use
 accounts.ts`'s `BACKEND_URL`; never override only one of the two to
 `127.0.0.1`.
 
+**`playwright-validation.md` reports `overall_result: FAIL` even though
+every test I ran passed** (MED-008 repair cycle, Codex finding) — check
+`missing_required_fields`/`failed_required_fields` in that report's
+machine-readable block. `overall_result` requires the COMPLETE MED-008
+suite (OWNER lifecycle, MANAGER/OPERATOR/CONTENT_EDITOR/AUDITOR role
+checks, tenant isolation, CSRF, session rejection) to have run and
+passed — a filtered/focused run (`npx playwright test -g <pattern>`)
+will correctly report the scenarios it didn't run as `NOT_RUN`, which
+fails the whole report by design. Run `npm run e2e:evidence` with no
+`-g` filter for evidence that can actually certify acceptance.
+
 **Seed reports `reconciled` instead of `already_seeded`** — not a
 failure. It means at least one managed entity (a tenant, account,
 membership, room, service type, schedule, reminder rule, patient, or

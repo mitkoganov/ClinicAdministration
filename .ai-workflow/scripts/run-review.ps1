@@ -154,6 +154,64 @@ $fence = [string]::new('`', 3)
 # An explicit -TaskId that disagrees with tasks/current/task.md's own Task ID
 # is a conflict and fails safely (throws) rather than silently picking one.
 # ---------------------------------------------------------------------------
+# MED-008 repair cycle (Codex finding): the SAME authoritative required-
+# field list frontend/scripts/convert-playwright-json-to-evidence.ts's
+# own REQUIRED_FIELDS constant defines - kept here as a second,
+# independent copy specifically so this review gate never has to TRUST
+# the converter's own overall_result alone (defense in depth: if the
+# converter itself ever regresses, this gate still catches it). If the
+# TS constant's field list ever changes, this list must be updated to
+# match - never silently drift apart.
+$Med008RequiredPlaywrightFields = @(
+    "owner_flow", "manager_flow", "operator_flow", "content_editor_flow",
+    "auditor_flow", "tenant_isolation", "csrf", "session_rejection",
+    "owner_patient_created", "owner_appointment_created", "owner_appointment_confirmed",
+    "owner_initial_reminder_found", "owner_appointment_rescheduled",
+    "owner_old_reminder_invalidated", "owner_new_reminder_materialized",
+    "owner_appointment_cancelled", "owner_cancelled_reminders_inactive", "owner_flow_cleanup"
+)
+
+function Get-Med008PlaywrightEvidenceFailures {
+    <#
+      Defense-in-depth validation of playwright-validation.md specifically
+      (MED-008 repair cycle, Codex finding: overall_result alone was not
+      trustworthy - a focused/partial Playwright run could report PASS).
+      Never relies on overall_result by itself - independently checks the
+      aggregate required-field counters AND every individual mandatory
+      field name, so a regression in EITHER the converter's aggregate
+      math OR a single field's value is caught here too.
+    #>
+    param([Parameter(Mandatory)][hashtable]$ReportFields, [Parameter(Mandatory)][string]$RelReportPath)
+
+    $failures = [System.Collections.Generic.List[string]]::new()
+
+    foreach ($counterField in @("required_fields_not_run", "required_fields_failed")) {
+        if (-not $ReportFields.ContainsKey($counterField)) {
+            $failures.Add("$RelReportPath is missing the '$counterField' field - cannot independently verify Playwright evidence completeness.")
+            continue
+        }
+        $counterValue = 0
+        if (-not [int]::TryParse($ReportFields[$counterField], [ref]$counterValue) -or $counterValue -ne 0) {
+            $failures.Add("$RelReportPath has $counterField = '$($ReportFields[$counterField])', not 0 - the Playwright suite did not fully and successfully cover every required MED-008 scenario.")
+        }
+    }
+    foreach ($listField in @("missing_required_fields", "failed_required_fields")) {
+        if ($ReportFields.ContainsKey($listField) -and -not [string]::IsNullOrWhiteSpace($ReportFields[$listField])) {
+            $failures.Add("$RelReportPath reports non-empty $listField = '$($ReportFields[$listField])'.")
+        }
+    }
+    foreach ($field in $Med008RequiredPlaywrightFields) {
+        if (-not $ReportFields.ContainsKey($field)) {
+            $failures.Add("$RelReportPath is missing required Playwright evidence field '$field'.")
+            continue
+        }
+        if ($ReportFields[$field] -ne "PASS") {
+            $failures.Add("$RelReportPath has required field '$field' = '$($ReportFields[$field])', not PASS.")
+        }
+    }
+    return $failures
+}
+
 function Get-Med008EvidenceGateFailures {
     <#
       The MED-008 evidence-completeness requirement set, factored out so the
@@ -172,6 +230,7 @@ function Get-Med008EvidenceGateFailures {
         "reports\feature-med-008-internal-test-environment-e2e-stabilization\runtime-validation.md",
         "reports\feature-med-008-internal-test-environment-e2e-stabilization\acceptance-summary.md"
     )
+    $playwrightReportRelPath = "reports\feature-med-008-internal-test-environment-e2e-stabilization\playwright-validation.md"
     $failures = [System.Collections.Generic.List[string]]::new()
     foreach ($relReportPath in $requiredReports) {
         $fullReportPath = Join-Path $RepoRoot $relReportPath
@@ -191,6 +250,10 @@ function Get-Med008EvidenceGateFailures {
         }
         if ($reportFields.ContainsKey("git_commit") -and $reportFields["git_commit"] -ne $EffectiveTargetCommit) {
             $failures.Add("$relReportPath is stale: git_commit '$($reportFields['git_commit'])' does not match the current review target '$EffectiveTargetCommit'.")
+        }
+        if ($relReportPath -eq $playwrightReportRelPath) {
+            $playwrightDefenseFailures = @(Get-Med008PlaywrightEvidenceFailures -ReportFields $reportFields -RelReportPath $relReportPath)
+            foreach ($pf in $playwrightDefenseFailures) { $failures.Add($pf) }
         }
     }
     return $failures
@@ -706,12 +769,12 @@ function Merge-ContextWindows {
 $script:FullEmbedLineThreshold = 60
 # Lines of untouched surrounding source kept on each side of a changed
 # region when reporting WHICH lines changed - deliberately small, since
-# the combined unified diff above already embeds 40 lines of real source
-# context per hunk (see --unified=40 below); this only needs to be wide
+# the combined unified diff above already embeds 25 lines of real source
+# context per hunk (see --unified=25 below); this only needs to be wide
 # enough to describe a sensible enclosing region, not to re-duplicate
 # that already-embedded text a second time (which is what made an
 # earlier version of this excerpt strategy blow the packet budget).
-$script:ExcerptContextLines = 12
+$script:ExcerptContextLines = 6
 
 function Get-SelfContainedFileExcerpt {
     <#
@@ -733,7 +796,7 @@ function Get-SelfContainedFileExcerpt {
           each window is reported by LINE RANGE, not by re-embedding the
           source text a second time. The actual text for every one of
           those lines is already fully present in the combined unified
-          diff section above (--unified=40: 40 lines of real, embedded
+          diff section above (--unified=25: 25 lines of real, embedded
           source context per hunk) - duplicating it again here was what
           made an earlier version of this excerpt strategy blow the
           packet's 950000-character budget across a long-lived branch's
@@ -764,7 +827,7 @@ function Get-SelfContainedFileExcerpt {
         $windows = Merge-ContextWindows -Ranges $ranges -ContextLines $script:ExcerptContextLines -TotalLines $totalLines
         $parts = [System.Collections.Generic.List[string]]::new()
         foreach ($w in $windows) {
-            $parts.Add("Changed region: current lines $($w.Start)-$($w.End) of $totalLines - the full source text for this range is embedded in full within the combined unified diff section above (--unified=40 context).")
+            $parts.Add("Changed region: current lines $($w.Start)-$($w.End) of $totalLines - the full source text for this range is embedded in full within the combined unified diff section above (--unified=25 context).")
         }
         return [PSCustomObject]@{ Mode = "diff-plus-context"; Content = ($parts -join "`n"); Windows = $windows }
     } catch {
@@ -1146,11 +1209,11 @@ function Build-ReviewPacket {
     # bare "every line is new" hunk, no surrounding context) - the
     # per-file "Tracked changed file (full current content)" section
     # created later in this function already embeds that same file's
-    # complete final content in full, so a --unified=40 rendering of a
+    # complete final content in full, so a --unified=25 rendering of a
     # pure addition here would be near-total duplication (every line
     # appears twice in the packet for zero additional review value,
     # since there is no "before" state to contrast against). Modified/
-    # renamed/deleted files keep their full --unified=40 context here,
+    # renamed/deleted files keep their full --unified=25 context here,
     # where the delta itself (not just the final state) is the evidence
     # that matters. This does not weaken Tier 1/completeness: added files
     # remain Tier 1 via their own per-file section either way (see the
@@ -1183,14 +1246,14 @@ function Build-ReviewPacket {
     # already excludes "reports" from the general file-scanning/candidate
     # collection above; this pathspec exclusion is the same exclusion
     # applied to the raw diff command itself, which was never wired to it.
-    $fullDiffLines = & git -C $RepoRoot diff --no-ext-diff -M --unified=40 @diffRangeArg -- . @diffPathspecExclusions ":(exclude)reports"
+    $fullDiffLines = & git -C $RepoRoot diff --no-ext-diff -M --unified=25 @diffRangeArg -- . @diffPathspecExclusions ":(exclude)reports"
     $fullDiff = ($fullDiffLines | Out-String).Trim()
     if ([string]::IsNullOrWhiteSpace($fullDiff)) { $fullDiff = "(empty relative to $baselineDescription, after excluding wholly-added files below - either no tracked-file changes at all, or every tracked change in range is itself a wholly-added file.)" }
     $addedFilesNote = if ($addedFilePaths.Count -gt 0) {
         "`n`nWholly-added files ($($addedFilePaths.Count)) are intentionally NOT re-diffed here (this would just repeat every line as a `"+`" addition with zero prior state to contrast against) - each has its own full-content `"Tracked changed file`"/`"Untracked file`" section below instead, which is the complete review evidence for a pure addition:`n" + ($addedFilePaths -join "`n")
     } else { "" }
     $diffFence = Get-SafeFence -Content $fullDiff
-    Add-Section -Title "git diff --no-ext-diff -M --unified=40 $diffRangeArg (tracked MODIFIED/renamed/deleted file changes, relative to $baselineDescription - wholly-added files are excluded here, see note)" -RelPath "(git diff)" `
+    Add-Section -Title "git diff --no-ext-diff -M --unified=25 $diffRangeArg (tracked MODIFIED/renamed/deleted file changes, relative to $baselineDescription - wholly-added files are excluded here, see note)" -RelPath "(git diff)" `
         -Content "$diffFence`ndiff`n$fullDiff`n$diffFence$addedFilesNote" -Tier 1
 
     # In Incremental mode, every file the diff touches is Tier 1 (never
@@ -2152,7 +2215,7 @@ steps_failed: 0
         # (PASS, matching commit) -> gate PASS (no failures).
         New-Item -ItemType Directory -Path (Join-Path $tempRepo $med008EvidenceRelDir) -Force | Out-Null
         $freshTargetCommit = $missingReportsHead
-        $freshFiles = @("smoke-validation.md", "playwright-validation.md", "backup-restore-validation.md", "runtime-validation.md", "acceptance-summary.md")
+        $freshFiles = @("smoke-validation.md", "backup-restore-validation.md", "runtime-validation.md", "acceptance-summary.md")
         foreach ($freshFile in $freshFiles) {
             $freshSummaryTemplate = @'
 ## Machine-readable summary
@@ -2167,6 +2230,26 @@ task_id: MED-008
             $freshSummary = $freshSummaryTemplate.Replace("GIT_COMMIT_PLACEHOLDER", $freshTargetCommit)
             Set-Content -Path (Join-Path $tempRepo "$med008EvidenceRelDir\$freshFile") -Value $freshSummary -NoNewline
         }
+        # playwright-validation.md needs every required field PASS (MED-008
+        # repair cycle, Codex finding) - a generic "overall_result: PASS"
+        # alone is no longer sufficient for this specific report, by design.
+        $freshPlaywrightLines = [System.Collections.Generic.List[string]]::new()
+        $freshPlaywrightLines.Add("## Machine-readable summary")
+        $freshPlaywrightLines.Add("")
+        $freshPlaywrightLines.Add('```')
+        $freshPlaywrightLines.Add("evidence_type: playwright")
+        $freshPlaywrightLines.Add("git_commit: $freshTargetCommit")
+        $freshPlaywrightLines.Add("task_id: MED-008")
+        foreach ($reqField in $Med008RequiredPlaywrightFields) { $freshPlaywrightLines.Add("${reqField}: PASS") }
+        $freshPlaywrightLines.Add("required_fields_total: $($Med008RequiredPlaywrightFields.Count)")
+        $freshPlaywrightLines.Add("required_fields_passed: $($Med008RequiredPlaywrightFields.Count)")
+        $freshPlaywrightLines.Add("required_fields_failed: 0")
+        $freshPlaywrightLines.Add("required_fields_not_run: 0")
+        $freshPlaywrightLines.Add("missing_required_fields: ")
+        $freshPlaywrightLines.Add("failed_required_fields: ")
+        $freshPlaywrightLines.Add("overall_result: PASS")
+        $freshPlaywrightLines.Add('```')
+        Set-Content -Path (Join-Path $tempRepo "$med008EvidenceRelDir\playwright-validation.md") -Value ($freshPlaywrightLines -join "`n") -NoNewline
         $freshFailures = Get-Med008EvidenceGateFailures -RepoRoot $tempRepo -EffectiveTargetCommit $freshTargetCommit
         if ($freshFailures.Count -ne 0) {
             $failures.Add("Scenario 27 (D): Get-Med008EvidenceGateFailures reported failures for all-fresh, all-PASS, commit-matched MED-008 reports: $($freshFailures -join '; ')")
@@ -2563,6 +2646,53 @@ Some task
         }
         & git -C $tempRepo add -A *>$null
         & git -C $tempRepo commit -q -m "settle after clean-source-tree gate scenarios" --allow-empty *>$null
+
+        # ---------------------------------------------------------------
+        # 51-55: mandatory Playwright evidence field defense-in-depth
+        # (Codex repair finding: overall_result alone was not trustworthy
+        # - a focused/partial Playwright run could still report a clean
+        # PASS). Get-Med008PlaywrightEvidenceFailures is a pure function
+        # over an already-parsed field hashtable, so these scenarios
+        # exercise it directly without needing real report files.
+        # ---------------------------------------------------------------
+        function New-AllPassPlaywrightFields {
+            $f = @{ overall_result = "PASS"; required_fields_not_run = "0"; required_fields_failed = "0"; missing_required_fields = ""; failed_required_fields = "" }
+            foreach ($req in $Med008RequiredPlaywrightFields) { $f[$req] = "PASS" }
+            return $f
+        }
+
+        # 51: overall PASS but manager_flow=NOT_RUN -> gate FAIL.
+        $f51 = New-AllPassPlaywrightFields
+        $f51["manager_flow"] = "NOT_RUN"
+        $failures51 = Get-Med008PlaywrightEvidenceFailures -ReportFields $f51 -RelReportPath "reports/.../playwright-validation.md"
+        if ($failures51.Count -eq 0) { $failures.Add("Scenario 51: manager_flow=NOT_RUN with overall_result=PASS was not flagged by the defense-in-depth check.") }
+
+        # 52: overall PASS but tenant_isolation field missing entirely -> FAIL.
+        $f52 = New-AllPassPlaywrightFields
+        $f52.Remove("tenant_isolation")
+        $failures52 = Get-Med008PlaywrightEvidenceFailures -ReportFields $f52 -RelReportPath "reports/.../playwright-validation.md"
+        if ($failures52.Count -eq 0) { $failures.Add("Scenario 52: a missing tenant_isolation field was not flagged by the defense-in-depth check.") }
+
+        # 53: overall PASS but required_fields_not_run=1 (aggregate counter
+        # disagrees with the individual fields, which all still say PASS -
+        # the counter check must catch this independently) -> FAIL.
+        $f53 = New-AllPassPlaywrightFields
+        $f53["required_fields_not_run"] = "1"
+        $failures53 = Get-Med008PlaywrightEvidenceFailures -ReportFields $f53 -RelReportPath "reports/.../playwright-validation.md"
+        if ($failures53.Count -eq 0) { $failures.Add("Scenario 53: required_fields_not_run=1 was not flagged by the defense-in-depth check even though every individual field said PASS.") }
+
+        # 54: every mandatory field genuinely PASS -> gate PASS (zero failures).
+        $f54 = New-AllPassPlaywrightFields
+        $failures54 = Get-Med008PlaywrightEvidenceFailures -ReportFields $f54 -RelReportPath "reports/.../playwright-validation.md"
+        if ($failures54.Count -ne 0) { $failures.Add("Scenario 54: a genuinely complete, all-PASS Playwright evidence report was incorrectly flagged: $($failures54 -join '; ')") }
+
+        # 55: a MED-009 (generic, non-MED-008) review must never require
+        # the MED-008 Playwright field schema - Build-ReviewPacket with
+        # the task-specific gate disabled must not even look at
+        # playwright-validation.md's contents.
+        & git -C $tempRepo checkout -q main *>$null
+        $med009Packet55 = Build-ReviewPacket -RepoRoot $tempRepo -ProtectedBranches @("main") -TaskSpecificEvidenceGateEnabled $false
+        if ($null -eq $med009Packet55) { $failures.Add("Scenario 55: a generic (non-MED-008) packet build unexpectedly failed/returned null.") }
     } finally {
         Remove-Item -Recurse -Force $tempRepo -ErrorAction SilentlyContinue
     }
@@ -2573,7 +2703,7 @@ Some task
         exit 1
     }
 
-    Write-Host "Diff-collection validation PASSED (50 scenarios, disposable repo at $tempRepo, now removed)."
+    Write-Host "Diff-collection validation PASSED (55 scenarios, disposable repo at $tempRepo, now removed)."
     exit 0
 }
 
