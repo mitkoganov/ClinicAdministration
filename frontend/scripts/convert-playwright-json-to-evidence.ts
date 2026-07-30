@@ -23,6 +23,15 @@
 // these fields is drawn from; overall_result is PASS only when every
 // required field is exactly PASS (never NOT_RUN, never FAIL), in
 // addition to the raw test-count check.
+//
+// MED-008 repair cycle (Codex finding, yet later cycle): `specOutcome`
+// only treated `failed`/`timedOut` as failures - a Playwright result
+// status of `interrupted` (or any other non-`passed`, non-`skipped`
+// value, including a missing/malformed status) fell through to a
+// PASS-shaped default. See `normalizePlaywrightResultStatus` below:
+// FAIL is now the fail-closed default for anything that is not exactly
+// `passed` or `skipped` - there is no default-PASS branch anywhere in
+// this file.
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -76,11 +85,36 @@ export function collectSpecs(suites: PlaywrightSuite[]): PlaywrightSpec[] {
   return specs;
 }
 
+// MED-008 repair cycle (Codex finding): fail-closed status normalization
+// - `passed` is the ONLY status that ever maps to PASS, `skipped` is the
+// only one that ever maps to NOT_RUN; every other value - `failed`,
+// `timedOut`, `interrupted`, any future/unknown Playwright status
+// string, a missing status, or a malformed (non-string) status - maps
+// to FAIL. There is deliberately no default-PASS branch: an aborted or
+// unrecognized result must never be silently treated as passing
+// acceptance evidence.
+export type NormalizedResultStatus = "PASS" | "FAIL" | "NOT_RUN";
+
+export function normalizePlaywrightResultStatus(status: unknown): NormalizedResultStatus {
+  if (status === "passed") return "PASS";
+  if (status === "skipped") return "NOT_RUN";
+  return "FAIL";
+}
+
 export function specOutcome(spec: PlaywrightSpec): "PASS" | "FAIL" | "SKIPPED" {
+  // No test entries at all (e.g. filtered out of this run entirely) -
+  // genuinely never scheduled, not an anomaly.
+  if (spec.tests.length === 0) return "SKIPPED";
   const allResults = spec.tests.flatMap((t) => t.results);
-  if (allResults.length === 0) return "SKIPPED";
-  if (allResults.some((r) => r.status === "failed" || r.status === "timedOut")) return "FAIL";
-  if (allResults.every((r) => r.status === "skipped")) return "SKIPPED";
+  // Test entries exist but produced ZERO recorded result attempts -
+  // this is never benign (a real Playwright run always records at
+  // least one result per attempted test) and must never be treated the
+  // same as "never scheduled" - e.g. a crash between test-start and
+  // result-write.
+  if (allResults.length === 0) return "FAIL";
+  const normalized = allResults.map((r) => normalizePlaywrightResultStatus(r.status));
+  if (normalized.some((n) => n === "FAIL")) return "FAIL";
+  if (normalized.every((n) => n === "NOT_RUN")) return "SKIPPED";
   return "PASS";
 }
 

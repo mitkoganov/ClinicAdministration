@@ -16,6 +16,7 @@ import {
   computeEvidence,
   findOutcome,
   findSpec,
+  normalizePlaywrightResultStatus,
   ownerLifecycleStepOutcomes,
   OWNER_LIFECYCLE_STEP_FIELDS,
   REQUIRED_FIELDS,
@@ -450,6 +451,81 @@ function testFilteredSingleTestRunYieldsOverallFail(): void {
   assertTruthy(evidence.missingRequiredFields.length >= REQUIRED_FIELDS.length - 1, "every other required field must be reported missing");
 }
 
+
+// --- MED-008 repair cycle (Codex finding): fail-closed terminal-status
+// classification - `interrupted` (and any other non-`passed`/`skipped`
+// status) must never fall through to a PASS-shaped default.
+
+function testNormalizeStatusPassed(): void {
+  assertEqual(normalizePlaywrightResultStatus("passed"), "PASS", "'passed' must normalize to PASS");
+}
+function testNormalizeStatusSkipped(): void {
+  assertEqual(normalizePlaywrightResultStatus("skipped"), "NOT_RUN", "'skipped' must normalize to NOT_RUN");
+}
+function testNormalizeStatusFailed(): void {
+  assertEqual(normalizePlaywrightResultStatus("failed"), "FAIL", "'failed' must normalize to FAIL");
+}
+function testNormalizeStatusTimedOut(): void {
+  assertEqual(normalizePlaywrightResultStatus("timedOut"), "FAIL", "'timedOut' must normalize to FAIL");
+}
+function testNormalizeStatusInterrupted(): void {
+  assertEqual(normalizePlaywrightResultStatus("interrupted"), "FAIL", "'interrupted' must normalize to FAIL, never fall through to PASS");
+}
+function testNormalizeStatusUnknownString(): void {
+  assertEqual(normalizePlaywrightResultStatus("some-future-status"), "FAIL", "an unrecognized status string must fail closed, never default to PASS");
+}
+function testNormalizeStatusMissing(): void {
+  assertEqual(normalizePlaywrightResultStatus(undefined), "FAIL", "a missing status must fail closed");
+  assertEqual(normalizePlaywrightResultStatus(null), "FAIL", "a null status must fail closed");
+}
+function testNormalizeStatusMalformed(): void {
+  assertEqual(normalizePlaywrightResultStatus(42), "FAIL", "a non-string status must fail closed");
+  assertEqual(normalizePlaywrightResultStatus({}), "FAIL", "an object status must fail closed");
+}
+
+function testSpecOutcomeInterruptedIsFail(): void {
+  assertEqual(specOutcome(makeSpec("a.spec.ts", "t", "interrupted")), "FAIL", "an interrupted result is FAIL");
+}
+function testSpecOutcomeUnknownStatusIsFail(): void {
+  assertEqual(specOutcome(makeSpec("a.spec.ts", "t", "weird-status")), "FAIL", "an unrecognized status is FAIL, never PASS");
+}
+function testSpecOutcomeEmptyResultsArrayIsFail(): void {
+  // A test ENTRY exists (Playwright scheduled it) but produced zero
+  // recorded result attempts - never treated the same as "never
+  // scheduled at all" (spec.tests === []), which stays SKIPPED.
+  const spec: PlaywrightSpec = { file: "a.spec.ts", title: "t", tests: [{ expectedStatus: "passed", results: [] }] };
+  assertEqual(specOutcome(spec), "FAIL", "a test entry with zero recorded results must be FAIL, never a silent skip");
+}
+function testSpecOutcomePassedPlusInterruptedDuplicateIsFail(): void {
+  const spec: PlaywrightSpec = {
+    file: "a.spec.ts",
+    title: "t",
+    tests: [{ expectedStatus: "passed", results: [{ status: "passed" }, { status: "interrupted" }] }],
+  };
+  assertEqual(specOutcome(spec), "FAIL", "a passed+interrupted combination must be FAIL - any FAIL-classified result always dominates");
+}
+function testSpecOutcomeInterruptedPlusSkippedIsFail(): void {
+  const spec: PlaywrightSpec = {
+    file: "a.spec.ts",
+    title: "t",
+    tests: [{ expectedStatus: "passed", results: [{ status: "interrupted" }, { status: "skipped" }] }],
+  };
+  assertEqual(specOutcome(spec), "FAIL", "interrupted+skipped must be FAIL, not NOT_RUN");
+}
+
+function testFindOutcomeInterruptedRequiredFieldYieldsFail(): void {
+  const specs = [makeSpec("e2e/role-restrictions.spec.ts", "MANAGER can perform operational administration (settings read succeeds)", "interrupted")];
+  assertEqual(findOutcome(specs, "role-restrictions", "MANAGER can perform"), "FAIL", "an interrupted required scenario must resolve to FAIL");
+}
+
+function testInterruptedRequiredFieldFailsOverallEvidence(): void {
+  const specs = fullSuiteSpecs().map((s) => (s.title.includes("MANAGER can perform") ? makeSpec(s.file, s.title, "interrupted") : s));
+  const evidence = computeEvidence(reportFromSpecs(specs));
+  assertEqual(evidence.fields.manager_flow, "FAIL", "manager_flow must reflect the interrupted result as FAIL");
+  assertEqual(evidence.overallResult, "FAIL", "an interrupted required field must fail the whole suite");
+  assertTruthy(evidence.failedRequiredFields.includes("manager_flow"), "manager_flow must be listed in failed_required_fields");
+}
+
 const checks: Array<() => void> = [
   testSpecOutcomePassed,
   testSpecOutcomeFailed,
@@ -488,6 +564,21 @@ const checks: Array<() => void> = [
   testOwnerOnlyRunYieldsOverallFail,
   testRoleOnlyRunYieldsOverallFail,
   testFilteredSingleTestRunYieldsOverallFail,
+  testNormalizeStatusPassed,
+  testNormalizeStatusSkipped,
+  testNormalizeStatusFailed,
+  testNormalizeStatusTimedOut,
+  testNormalizeStatusInterrupted,
+  testNormalizeStatusUnknownString,
+  testNormalizeStatusMissing,
+  testNormalizeStatusMalformed,
+  testSpecOutcomeInterruptedIsFail,
+  testSpecOutcomeUnknownStatusIsFail,
+  testSpecOutcomeEmptyResultsArrayIsFail,
+  testSpecOutcomePassedPlusInterruptedDuplicateIsFail,
+  testSpecOutcomeInterruptedPlusSkippedIsFail,
+  testFindOutcomeInterruptedRequiredFieldYieldsFail,
+  testInterruptedRequiredFieldFailsOverallEvidence,
 ];
 
 let failures = 0;

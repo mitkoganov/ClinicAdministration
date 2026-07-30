@@ -399,6 +399,17 @@ resulting evidence can never certify MED-008 acceptance - always run
 the complete suite (`npm run e2e:evidence`, no `-g` filter) before
 treating `playwright-validation.md` as final evidence.
 
+**A crashed/interrupted test never reports `PASS`** (MED-008 repair
+cycle, Codex finding: a spec whose run was aborted mid-suite - Playwright
+status `interrupted` - or that produced an unrecognized/malformed status
+used to fall through to the same PASS-shaped default as a real pass).
+`convert-playwright-json-to-evidence.ts`'s `normalizePlaywrightResultStatus`
+now only ever returns `NOT_RUN` for an explicit `skipped` status (or a
+spec with no test entries at all); every other status - `interrupted`,
+`timedOut`, `failed`, an unknown string, a missing/malformed value, or a
+test entry that produced zero recorded result attempts - is classified
+`FAIL`. There is no default-PASS code path anywhere in this function.
+
 ## Stopping / restarting / persistence
 
 ```
